@@ -15,7 +15,6 @@ def timeout(timeout: int = 3000):
         job_func = func(
             task_wrapper,
             name=fname,
-            keep_result=True,
             timeout=timeout,  # parameterize this
         )
         return job_func

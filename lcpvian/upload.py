@@ -50,7 +50,7 @@ async def _create_status_check(request: web.Request, job_id: str) -> web.Respons
     """
     What to do when user check status on an upload job
     """
-    job = Job(job_id, redis=request.app["aredis"])
+    job = Job(job_id, redis=request.app["aredis"], _queue_name="background")
     status = await job.status()
     msg = f"""Please wait: corpus processing in progress..."""
     # project = job.kwargs["project"]

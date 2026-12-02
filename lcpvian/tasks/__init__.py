@@ -43,7 +43,6 @@ for module in (
         job_func = func(
             obj,
             name=f"{module.__name__}.{obj.__qualname__}",
-            keep_result=True,
             timeout=300,  # default arq value
         )
         _registered_tasks.append(job_func)
