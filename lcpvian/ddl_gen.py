@@ -1137,8 +1137,8 @@ class CTProcessor:
             self.globals.prep_seg_updates.append(f"\n\n{searchpath}\n{update}")
 
         # todo: check this again
-        for i in range(1, self.globals.num_partitions):
-            if i == self.globals.num_partitions - 1 and i > 1:
+        for i in range(1, self.globals.num_partitions + 1):
+            if i == self.globals.num_partitions:
                 batch = batchname.replace("<batch>", "rest")
             else:
                 batch = batchname.replace("<batch>", str(i))
