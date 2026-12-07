@@ -1,3 +1,5 @@
+import os
+import re
 import requests
 import pytest
 import xml.etree.ElementTree as ET
@@ -11,6 +13,8 @@ def test_fcs():
     ED = "{http://clarin.eu/fcs/endpoint-description}"
     HITS = "{http://clarin.eu/fcs/dataview/hits}"
     FCS = "{http://clarin.eu/fcs/resource}"
+
+    HERE = os.path.dirname(__file__)
 
     # check description of endpoint (no list of corpora)
     response = requests.get(URL).text
@@ -33,6 +37,23 @@ def test_fcs():
     assert len(corpora) > 30, AssertionError(
         "FCS lists fewer than 30 public corpora, which is unexpected"
     )
+
+    # check as https://alpha-contentsearch.clarin.eu/stats does it
+    iso = {}
+    with open(os.path.join(HERE, "iso-639-3.tab"), "r") as iso_input:
+        iso_input.readline()  # skip header
+        while line := iso_input.readline():
+            iso[re.split("[\t ]", line)[0].strip()] = 1
+    response = requests.get(
+        f"{URL}?operation=explain&version=1.2&x-fcs-endpoint-description=true"
+    ).text
+    parsed_response = ET.fromstring(response)
+    corpora = parsed_response.findall(f".//{ED}Resource")
+    for corpus in corpora:
+        for lg in corpus.findall(f".//{ED}Language"):
+            assert (
+                lg.text and lg.text in iso
+            ), f"Invalid language reference for {corpus.get('pid')}: {lg.text}"
 
     # check simple query (no context)
     response = requests.get(f"{URL}?operation=searchRetrieve&query=Elephant").text

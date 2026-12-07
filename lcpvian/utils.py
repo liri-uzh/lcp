@@ -792,6 +792,8 @@ def _get_iso639_3(lang: str) -> str:
         return "ron"
     if lang == "gs":
         return "gsw"
+    if lang == "und":
+        return "und"
     return ""
 
 
