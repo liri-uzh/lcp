@@ -38,7 +38,7 @@ from .tasker import enqueue
 QUERY_TTL = int(os.getenv("QUERY_TTL", 5000))
 MAX_KWIC_LINES = int(os.getenv("DEFAULT_MAX_KWIC_LINES", 9999))
 QUERY_TIMEOUT = int(os.getenv("QUERY_TIMEOUT", 1000))
-UPLOAD_TIMEOUT = int(os.getenv("UPLOAD_TIMEOUT", 43200))
+UPLOAD_TIMEOUT = int(os.getenv("UPLOAD_TIMEOUT", 86400))
 
 
 SERIALIZABLES = (

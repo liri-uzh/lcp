@@ -96,19 +96,14 @@ class DDL:
                 annotations jsonb
             );""")
 
-        self.compute_prep_segs: Callable[[str, str, str], str] = lambda x, y, z: dedent(
+        self.compute_prep_segs: Callable[[str, str, str, str], str] = lambda x, y, z, s: dedent(
             f"""
              INSERT INTO {z.rstrip("0")}
                    (SELECT {x}
                         , min({y}) AS id_offset
-                        , to_jsonb(array_agg(toks ORDER BY {y})) AS content
-                        , '{LB}{RB}'::jsonb AS annotations
-                     FROM (
-                          SELECT {x}
-                               , {y}
-                               , jsonb_build_array(
-                                    %s
-                           ORDER BY {y}) x
+                        , jsonb_agg(jsonb_build_array({s}) ORDER BY {y}) AS content
+                        , '{{}}'::jsonb AS annotations
+                    FROM %s
                     GROUP BY {x});"""
         )
 
@@ -1089,19 +1084,20 @@ class CTProcessor:
             json_joins.append(fk["table"] + right_part)
 
         json_joins_str = "JOIN " + f"\n                LEFT JOIN ".join(json_joins)
-        json_sel = (
-            "\n                      , ".join(
-                [sql.Identifier(cn).as_string() for cn in rel_cols_names]
-            )
-            + f"\n                     ) AS toks\n                FROM {{batch}}\n                "
-            + json_joins_str
-        )
-
+        # json_sel = (
+        #     "\n                      , ".join(
+        #         [sql.Identifier(cn).as_string() for cn in rel_cols_names]
+        #     )
+        #     + f"\n                     ) AS toks\n                FROM {{batch}}\n                "
+        #     + json_joins_str
+        # )
+        json_sel = " {batch} " + json_joins_str
         query: str = (
             self.ddl.compute_prep_segs(
                 seg_tab.primary_key()[0].name,
                 tok_pk.name,
                 f"prepared_{seg_tab.name}",
+                ",".join(sql.Identifier(cn).as_string() for cn in rel_cols_names)
             )
             % json_sel
         )

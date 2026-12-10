@@ -136,7 +136,8 @@ async def insert_data(
         return row
     except Exception as e:
         tb = traceback.format_exc()
-        print(f"Upload failure: {e.__class__} : {e}; {tb}")
+        error_msg = f"Upload failure: {e.__class__} : {e}; {tb}"
+        print(error_msg)
         msg_id = msg_id_for_pub()
         uploads_path = os.getenv("TEMP_UPLOADS_PATH", "uploads")
         path = os.path.join(uploads_path, project)
@@ -160,6 +161,7 @@ async def insert_data(
                 "value": str(e),
             }
             await _publish_msg(ctx["redis"], cast(JSONObject, jso), msg_id)
+        return error_msg
 
 
 @handle_general_failure

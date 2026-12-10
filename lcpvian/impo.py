@@ -496,7 +496,8 @@ class Importer:
         self.update_progress(msg)
         inserts = [self.insert.format("{}", batch=batch) for batch in self.batches]
         await self.process_data(inserts, self.run_script, progress=progress)
-        msg = f"Running {len(self.updates)} * {len(self.batches)} prepared annotations tasks:\n{self.updates}\n"
+        str_updates = '\n'.join(self.updates)
+        msg = f"Running {len(self.updates)} * {len(self.batches)} prepared annotations tasks:\n{str_updates}\n"
         self.update_progress(msg)
         updates = [
             u.format(LB="{", RB="}", batch=batch)

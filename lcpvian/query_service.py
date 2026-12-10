@@ -51,7 +51,7 @@ class QueryService:
             os.getenv("QUERY_ENTIRE_CORPUS_CALLBACK_TIMEOUT", 99999)
         )
         self.callback_timeout = int(os.getenv("QUERY_CALLBACK_TIMEOUT", 5000))
-        self.upload_timeout = int(os.getenv("UPLOAD_TIMEOUT", 43200))
+        self.upload_timeout = int(os.getenv("UPLOAD_TIMEOUT", 86400))
         self.query_ttl = int(os.getenv("QUERY_TTL", 5000))
 
     async def cancel(self, job: Job | str) -> str:

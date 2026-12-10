@@ -87,7 +87,7 @@ async def _status_check(request: web.Request, job_id: str) -> web.Response:
     status = await job.status()
     msg = f"""Please wait: corpus processing in progress..."""
 
-    if status == "failed":  # TODO: no "failed" status in Arq
+    if status == "not found":
         msg = f"Error: {status}"
     elif status == "complete":
         msg = f"""
@@ -103,7 +103,12 @@ async def _status_check(request: web.Request, job_id: str) -> web.Response:
     }
     try:
         result = await job.result()
-        ret["corpus_id"] = result[0]
+        if isinstance(result, str) and result.startswith("Upload failure"):
+            ret["status"] = "failed"
+            ret["error"] = result
+            ret["info"] = result
+        else:
+            ret["corpus_id"] = result[0]
     except:
         pass
     if progress:
