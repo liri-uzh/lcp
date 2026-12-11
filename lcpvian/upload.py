@@ -241,7 +241,7 @@ async def _validate_upload_request(
     except Exception as e:
         return False, {"error": f"Unauthorized: {str(e)}"}
 
-    if int(headers.get("Upload-Length", 0)) > 100_000_000_000:  # 100GB limit
+    if int(headers.get("Upload-Length", 0)) > 200_000_000_000:  # 200GB limit
         return False, {"error": "File too large"}
 
     payload["filename"] = filename
