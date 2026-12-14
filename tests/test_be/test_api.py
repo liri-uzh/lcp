@@ -54,7 +54,7 @@ def test_api():
     )
 
     # 2. check details of single corpus
-    first_corpus_id = next(k for k in corpora)
+    first_corpus_id = next(k for k,v in corpora.items() if not v.get("authRequired"))
     first_corpus_details = requests.get(f"{URL}/corpora/{first_corpus_id}").json()
     assert all(
         first_corpus_details.get(k) for k in MANDATORY_CONFIG_FIELDS
