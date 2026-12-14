@@ -55,7 +55,11 @@ async def _create_status_check(request: web.Request, job_id: str) -> web.Respons
     msg = f"""Please wait: corpus processing in progress..."""
     # project = job.kwargs["project"]
     if status == "complete":
-        msg = f"""Template validated successfully"""
+        msg = "Template validated successfully"
+    elif status == "in_progress":
+        msg = "In progress"
+    elif status in ("deferred", "queued"):
+        msg = "Planned"
     else:
         msg = f"Error: {status}"
     kwargs = await get_job_kwargs(job)

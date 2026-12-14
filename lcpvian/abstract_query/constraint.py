@@ -671,9 +671,10 @@ class Constraint:
             elif left_type == right_type:
                 formed_condition = f"{left} {self.op} {right}"
             else:
-                raise TypeError(
-                    f"Could not resolve comparison {left} {self.op} {right}"
-                )
+                # try to coerce
+                coerced_left = left if left_type == "string" else f"({left})::text"
+                coerced_right = right if right_type == "string" else f"({right})::text"
+                formed_condition = f"{coerced_left} {self.op} {coerced_right}"
 
         self._joins.pop("", None)
         self._conditions.add(formed_condition)
