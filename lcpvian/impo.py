@@ -56,8 +56,7 @@ from sqlalchemy.engine.row import Row
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.sql import text
 
-from .configure import CorpusTemplate, Meta
-from .typed import JSONObject, MainCorpus, Params, RunScript
+from .typed import CorpusTemplate, Meta, JSONObject, MainCorpus, Params, RunScript
 from .utils import (
     copy_to_table,
     _format_config_query,
@@ -497,7 +496,8 @@ class Importer:
         self.update_progress(msg)
         inserts = [self.insert.format("{}", batch=batch) for batch in self.batches]
         await self.process_data(inserts, self.run_script, progress=progress)
-        msg = f"Running {len(self.updates)} * {len(self.batches)} prepared annotations tasks:\n{self.updates}\n"
+        str_updates = '\n'.join(self.updates)
+        msg = f"Running {len(self.updates)} * {len(self.batches)} prepared annotations tasks:\n{str_updates}\n"
         self.update_progress(msg)
         updates = [
             u.format(LB="{", RB="}", batch=batch)

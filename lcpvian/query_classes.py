@@ -1,37 +1,45 @@
+"""
+query_classes.py: defines the Request and QueryInfo classes
+
+This is where most of the logic or running a query from start to finish happens,
+while the files query.py and tasks/query.py orchestrate the app-worker communication.
+"""
+
 import asyncio
 import json
-import traceback
+import logging
 import os
+import traceback
 
 from aiohttp import web
 from redis import Redis as RedisConnection
-from rq import Callback, Queue
-from rq.command import send_stop_job_command
-from rq.job import Job
-from types import TracebackType
-from typing import cast, Any, Callable
+from arq.jobs import Job
+from typing import cast, Any
 from uuid import uuid4
 
 from .abstract_query.create import json_to_sql
 from .abstract_query.typed import QueryJSON
-from .callbacks import _general_failure
+
 from .convert import _aggregate_results
-from .jobfuncs import _db_query, _export_db
+from .jobfuncs import _db_query
 from .redis_proxies import RedisDict, RedisList
 from .typed import JSONObject, Batch
 from .utils import (
     _get_query_batches,
     _publish_msg,
+    msg_id_for_pub,
     hasher,
     push_msg,
     CustomEncoder,
 )
+from .redis import get_redis, get_job_meta, set_job_meta
+from .tasker import enqueue
 
-MESSAGE_TTL = int(os.getenv("REDIS_WS_MESSSAGE_TTL", 5000))
 QUERY_TTL = int(os.getenv("QUERY_TTL", 5000))
+MAX_KWIC_LINES = int(os.getenv("DEFAULT_MAX_KWIC_LINES", 9999))
 QUERY_TIMEOUT = int(os.getenv("QUERY_TIMEOUT", 1000))
-FULL_QUERY_TIMEOUT = int(os.getenv("QUERY_ENTIRE_CORPUS_CALLBACK_TIMEOUT", 99999))
-MAX_KWIC_LINES = int(os.getenv("DEFAULT_MAX_KWIC_LINES", 9999999))
+UPLOAD_TIMEOUT = int(os.getenv("UPLOAD_TIMEOUT", 86400))
+
 
 SERIALIZABLES = (
     int,
@@ -46,20 +54,6 @@ SERIALIZABLES = (
     frozenset,
     dict,
 )
-
-
-def _qi_job_failure(
-    job: Job,
-    connection: RedisConnection,
-    typ: type,
-    value: BaseException,
-    trace: TracebackType,
-) -> None:
-    qi_hash: str = job.meta.get("qi_hash", "")
-    qi: QueryInfo = QueryInfo(qi_hash, connection)
-    tb = traceback.format_exc()
-    qi.publish("\n".join([str(value), tb]), "failure")
-    return _general_failure(job, connection, typ, value, trace)
 
 
 def _merge_results(exisitng: dict, incoming: dict):
@@ -86,7 +80,9 @@ class Request:
 
         if "hash" in redis_request:
             self.hash: str = cast(str, redis_request["hash"])
-        self._full = cast(bool, request.get("full", False))
+        self._full = cast(
+            bool, request.get("full", False) or redis_request.get("full", False)
+        )
         self._id = cast(str, id)
 
         if "id" in redis_request:
@@ -96,7 +92,9 @@ class Request:
             redis_request[k] = v
         # The attributes below are immutable
         self.id: str = cast(str, redis_request["id"] or id)
-        self.synchronous: bool = cast(bool, redis_request.get("synchronous", False))
+        synchronous = redis_request.get("synchronous", False)
+        self.synchronous: bool = cast(bool, synchronous)
+        self.to_buffer: bool = cast(bool, redis_request.get("to_buffer") or synchronous)
         self.requested: int = cast(int, redis_request.get("requested", 0))
         self.full: bool = cast(bool, redis_request.get("full", False))
         self.raw_hits: bool = cast(bool, redis_request.get("raw_hits", False))
@@ -223,7 +221,7 @@ class Request:
     def delete_if_done(self, qi: "QueryInfo"):
         if not self.is_done(qi):
             return
-        print(f"[{self.id}] DELETE REQUEST NOW")
+        logging.debug(f"[{self.id}] DELETE REQUEST NOW")
         qi.delete_request(self)
 
     def lines_for_batch(self, qi: "QueryInfo", batch_name: str) -> tuple[int, int]:
@@ -298,6 +296,49 @@ class Request:
             ret["status"] = "finished"
         return ret
 
+    def trim_result_for_fe(self, qi: "QueryInfo", payload: dict, batch_hash: str):
+        """
+        Limit the number of KWIC lines and segments when sending to frontend.
+        Do not directly edit payload["result"] as it might be a RedisList object.
+        """
+        MAX_SENT_LINES = int(MAX_KWIC_LINES * 1.5)  # heuristics
+        MAX_ANN_LINES = MAX_SENT_LINES
+        # calculate the total number of sent segments already sent (outside from this batch)
+        total_seg_sent = sum(
+            cast(list, self.lines_batch.get(h, [0, 0, 0]))[2]
+            for h in self.sent_hashes
+            if h != batch_hash
+        )
+        kwic_keys = [str(k) for k in qi.kwic_keys]
+        incoming_results = payload["result"]
+        payload["result"] = {}
+        results_keys = [k for k in incoming_results]
+        for k in results_keys:
+            if k == "-1":
+                if total_seg_sent > MAX_SENT_LINES:
+                    # Do not send any more segments if we're already past the max
+                    payload["result"][k] = {}
+                    continue
+                payload["result"][k] = {
+                    k: v
+                    for n, (k, v) in enumerate(incoming_results[k].items())
+                    if n < MAX_SENT_LINES
+                }
+            if k == "-2":
+                if total_seg_sent > MAX_SENT_LINES:
+                    # Do not send any more annotations if we're already past the max segments
+                    payload["result"][k] = []
+                    continue
+                payload["result"][k] = [
+                    v for n, v in enumerate(incoming_results[k]) if n < MAX_ANN_LINES
+                ]
+            if k not in kwic_keys:
+                payload["result"][k] = incoming_results[k]
+                continue
+            payload["result"][k] = [
+                v for n, v in enumerate(incoming_results[k]) if n < MAX_KWIC_LINES
+            ]
+
     async def send_segments(
         self, app: web.Application, qi: "QueryInfo", batch_name: str
     ):
@@ -307,7 +348,7 @@ class Request:
         """
         if self.raw_hits:
             return
-        print(f"[{self.id}] send segments {batch_name}")
+        logging.debug(f"[{self.id}] send segments {batch_name}")
         seg_hashes: list[str] = [x for x in qi.segments_for_batch[batch_name]]
         if all(x in self.sent_hashes for x in seg_hashes):
             return
@@ -333,7 +374,6 @@ class Request:
                 },
             )
             self.sent_hashes[seg_hash] = len(prep_seg_lines)
-        # print("after updaing sent_hashes", self.sent_hashes)
         results["0"] = {"result_sets": qi.result_sets, "meta_labels": qi.meta_labels}
         for k in results["0"]:
             if isinstance(results["0"][k], RedisList):
@@ -346,22 +386,24 @@ class Request:
         if not self.is_done(qi):
             payload["more_data_available"] = True
         to_msg = (
-            "to sync request"
-            if self.synchronous
+            "to buffer"
+            if self.to_buffer
             else f"to user '{self.user}' room '{self.room}'"
         )
         batch_hash, _ = qi.query_batches[batch_name]
-        print(
+        logging.debug(
             f"[{self.id}] Sending {nsegs} segments for batch {batch_name} (hash {qi.hash}; batch hash {batch_hash}) {to_msg}"
         )
         if self.to_export:
             xp_format = self.to_export.get("format", "xml") or "xml"
-            export = app["exporters"][xp_format].export
-            qi.enqueue(export, self.id, self.hash, payload)
-        elif self.synchronous:
+            req = next(r for r in qi.requests if r.to_export)
+            exporter = app["exporters"][xp_format](req, qi)
+            await exporter.export_payload(payload)
+        elif self.to_buffer:
             req_buffer = app["query_buffers"][self.id]
             _merge_results(req_buffer, results)
         else:
+            self.trim_result_for_fe(qi, payload, batch_hash)
             await push_msg(
                 app["websockets"],
                 self.room,
@@ -369,14 +411,14 @@ class Request:
                 skip=None,
                 just=(self.room, self.user),
             )
-        print(f"[{self.id}] sent {nsegs} segments {batch_name}")
+        logging.debug(f"[{self.id}] sent {nsegs} segments {batch_name}")
 
     async def send_query(self, app: web.Application, qi: "QueryInfo", batch_name: str):
         """
         Fetch the query results for the batch, filter the lines needed for this request
         and send them to the client
         """
-        print(f"[{self.id}] send query {batch_name}")
+        logging.debug(f"[{self.id}] send query {batch_name}")
         batch_hash, _ = qi.query_batches[batch_name]
         if batch_hash in self.sent_hashes:
             if len(qi.query_batches) > len(self.sent_hashes) and all(
@@ -405,8 +447,9 @@ class Request:
                     offset_this_batch + lines_this_batch,
                 )
             )
+        # The middle number is the number of lines sent
         self.lines_batch[batch_hash] = [offset_this_batch, lines_this_batch, n_seg_ids]
-        _, results = qi.get_stats_results()  # fetch any stats results first
+        _, results = await qi.get_stats_results()  # fetch any stats results first
         is_full = True if self.full else False
         lines_so_far = -1
         kwic_keys = [str(k) for k in qi.kwic_keys]
@@ -445,22 +488,24 @@ class Request:
         )
         payload["more_data_available"] = more_in_batch
         to_msg = (
-            "to sync request"
-            if self.synchronous
+            "to buffer"
+            if self.to_buffer
             else f"to user '{self.user}' room '{self.room}'"
         )
         actual_nlines = lines_so_far + 1 - offset_this_batch
-        print(
-            f"[{self.id}] Sending {actual_nlines} results lines for batch {batch_name} ({batch_hash}; QI {qi.hash}) {to_msg}"
+        logging.debug(
+            f"[{self.id}] Sending {actual_nlines} KWIC lines for batch {batch_name} ({batch_hash}; QI {qi.hash}) {to_msg}"
         )
         if self.to_export:
             xp_format = self.to_export.get("format", "xml") or "xml"
-            export = app["exporters"][xp_format].export
-            qi.enqueue(export, self.id, self.hash, payload)
-        elif self.synchronous:
+            req = next(r for r in qi.requests if r.to_export)
+            exporter = app["exporters"][xp_format](req, qi)
+            await exporter.export_payload(payload)
+        elif self.to_buffer:
             req_buffer = app["query_buffers"][self.id]
             _merge_results(req_buffer, results)
         else:
+            self.trim_result_for_fe(qi, payload, batch_hash)
             await push_msg(
                 app["websockets"],
                 self.room,
@@ -468,24 +513,21 @@ class Request:
                 skip=None,
                 just=(self.room, self.user),
             )
-        print(f"[{self.id}] sent {actual_nlines} results lines for batch {batch_name}")
+        logging.debug(
+            f"[{self.id}] sent {actual_nlines} KWIC lines for batch {batch_name}"
+        )
 
     async def error(
         self, app: web.Application, qi: "QueryInfo", error: str = "unknown"
     ):
-        print(f"[{self.id}] Error while running the query:", error)
+        logging.debug(f"[{self.id}] Error while running the query: {error}")
         if self.to_export:
-            qi.enqueue(
-                _export_db,
-                qi.hash,
-                self.to_export.get("format", "xml"),
-                "update",
-                self.offset,
-                self.requested,
-                failure=True,
-                message=error,
+            xp_format = self.to_export.get("format", "xml") or "xml"
+            req = next(r for r in qi.requests if r.to_export)
+            await app["exporters"][xp_format].error(
+                error, qi.hash, offset=req.offset, requested=req.requested
             )
-        if self.synchronous:
+        if self.to_buffer:
             try:
                 req_buffer = app["query_buffers"][self.id]
                 req_buffer["error"] = error
@@ -531,7 +573,7 @@ class Request:
             self.delete_if_done(qi)
         except Exception as e:
             tb = traceback.format_exc()
-            qi.publish("\n".join([str(e), tb]), "failure")
+            await qi.publish("\n".join([str(e), tb]), "failure")
 
 
 class QueryInfo:
@@ -569,14 +611,13 @@ class QueryInfo:
         if isinstance(self.result_sets, RedisList):
             self.result_sets = self.result_sets.to_list()
 
-    def enqueue(
+    async def enqueue(
         self,
-        method,
+        method: str,
         *args,
         job_id: str | None = None,
-        callback: Callable | None = None,
         **kwargs,
-    ) -> Job:
+    ) -> Job | None:
         """
         Adds a job to the query or background queue, as appropriate
         Can be called either from the main app or from a worker
@@ -584,31 +625,25 @@ class QueryInfo:
         queue: str = (
             "background" if all(r.to_export for r in self.requests) else "query"
         )
-        q = Queue(queue, connection=self._connection)
         enqueued_job_ids = [jid for jid in self.enqueued_jobs]
         # Clear any job that needs to be cleared
         for jid in enqueued_job_ids:
             try:
-                job = Job.fetch(jid, self._connection)
-                if not (job.is_started or job.is_scheduled or job.is_queued):
+                redis = await get_redis()
+                job = Job(jid, redis=redis)
+                job_status = await job.status()
+                if job_status in ("complete", "not_found"):
                     self.enqueued_jobs.pop(jid, "")
             except:
                 self.enqueued_jobs.pop(jid, "")
-        on_success: Callback | None = (
-            Callback(callback, QUERY_TIMEOUT) if callback else None
-        )
-        j = q.enqueue(
-            method,
-            on_success=on_success,
-            on_failure=Callback(_qi_job_failure, QUERY_TIMEOUT),
-            result_ttl=QUERY_TTL,
-            job_timeout=FULL_QUERY_TIMEOUT if self.full else QUERY_TIMEOUT,
-            args=args,
-            job_id=job_id,
-        )
-        j.meta["qi_hash"] = self.hash  # used in failure callback
-        j.save_meta()
-        self.enqueued_jobs[j.id] = 1
+        # timeout = UPLOAD_TIMEOUT if queue == "background" else QUERY_TIMEOUT
+        # timeout = 2  # 2s
+        j = await enqueue(method, *args, **kwargs, job_id=job_id, queue=queue)
+        j_meta = await get_job_meta(cast(Job, j))
+        j_meta["qi_hash"] = self.hash  # used in failure callback
+        await set_job_meta(cast(Job, j), j_meta)
+        self.enqueued_jobs["" if j is None else j.job_id] = 1
+        print("Enqueued jobs: ", [jid for jid in self.enqueued_jobs])
         return j
 
     def set_cache(self, key: str, data: Any):
@@ -620,21 +655,25 @@ class QueryInfo:
         self._connection.expire(key, QUERY_TTL)
         return cast(list, json.loads(res_json))
 
-    async def query(self, qhash: str, script: str, params: dict = {}) -> Any:
+    async def query(
+        self, qhash: str, script: str, params: dict = {}, ctx: dict = {}
+    ) -> Any:
         """
         Helper to make sure the results are stored in redis
         """
-        res = await _db_query(script, params=params)
+        res = await _db_query(ctx, script, params=params)
         self.set_cache(qhash, res)
         return res
 
-    def publish(self, batch_name: str, typ: str, custom_payload: dict[str, Any] = {}):
+    async def publish(
+        self, batch_name: str, typ: str, custom_payload: dict[str, Any] = {}
+    ):
         """
         Notify the app that results are available
         """
         if typ == "failure":
-            self.running_batch = ""
-        msg_id: str = str(uuid4())
+            self.running_batches = {}
+        msg_id: str = msg_id_for_pub()
         payload: dict[str, Any] = {
             "callback_query": typ,
             "batch": batch_name,
@@ -645,7 +684,7 @@ class QueryInfo:
                 payload.pop(k, None)
                 continue
             payload[k] = v
-        _publish_msg(
+        await _publish_msg(
             self._connection,
             payload,
             msg_id=msg_id,
@@ -722,22 +761,30 @@ class QueryInfo:
 
     @enqueued_jobs.setter
     def enqueued_jobs(self, value: dict[str, int]):
-        if "enqueued_jobs" not in self.qi:
-            self.qi["enqueued_jobs"] = {}
-        for k, v in value.items():
-            self.qi["enqueued_jobs"][k] = v
+        self.qi["enqueued_jobs"] = value
 
     @property
     def json_query(self) -> dict:
         return json.loads(self._json_query)
 
     @property
-    def running_batch(self) -> str:
-        return self.qi.get("running_batch", "")
+    def running_batches(self) -> dict[str, int]:
+        if "running_batches" not in self.qi:
+            self.qi["running_batches"] = {}
+        running_batches = cast(dict[str, int], self.qi["running_batches"])
+        return running_batches
 
-    @running_batch.setter
-    def running_batch(self, value: str):
-        self.qi["running_batch"] = value
+    @running_batches.setter
+    def running_batches(self, value: dict[str, int]):
+        if "running_batches" not in self.qi:
+            self.qi["running_batches"] = {}
+        old_keys = list(self.qi["running_batches"].keys())
+        for k in old_keys:
+            if k in value:
+                continue
+            del self.qi["running_batches"][k]
+        for k, v in value.items():
+            self.qi["running_batches"][k] = v
 
     @property
     def done_batches(self) -> dict[str, int]:
@@ -804,7 +851,7 @@ class QueryInfo:
             return
         self.qi["requests"].pop(idx)
 
-    def stop_request(self, request: Request):
+    async def stop_request(self, request: Request):
         """
         Stop an active request and cancels any related active query as applicable
         """
@@ -812,15 +859,19 @@ class QueryInfo:
         if self.requests:
             return
         jids = [jid for jid in self.enqueued_jobs]
+        logging.debug(f"Stopping all jobs for request {request.id} (JIDs: {jids})")
         for jid in jids:
             try:
-                job = Job.fetch(jid, self._connection)
-                if job.is_started or job.is_scheduled or job.is_queued:
-                    job.cancel()
-                    send_stop_job_command(self._connection, jid)
-                    self.enqueued_jobs.pop(jid, "")
+                redis = await get_redis()
+                job = Job(jid, redis=redis)
+                await job.abort()
+                self.enqueued_jobs.pop(jid, "")
             except:
                 self.enqueued_jobs.pop(jid, "")
+        self.enqueued_jobs = self.enqueued_jobs
+        logging.debug(
+            f"Stopped all jobs for request {request.id} (remaining JIDs: {[jid for jid in self.enqueued_jobs]})"
+        )
 
     def get_lines_batch(self, batch_name: str) -> tuple[int, int]:
         """
@@ -836,18 +887,19 @@ class QueryInfo:
             lines_before_batch += nlines
         return (lines_before_batch, lines_this_batch)
 
-    def get_stats_results(self) -> tuple[list, dict]:
+    async def get_stats_results(self) -> tuple[list, dict]:
         """
         All the non-KWIC results
         """
         if not self.query_batches:
             return ([], {})
         try:
+            redis = await get_redis()
             first_job = next(
-                Job.fetch(qjid, self._connection)
-                for qjid, _ in self.query_batches.values()
+                Job(qjid, redis=redis) for qjid, _ in self.query_batches.values()
             )
-            batches, stats = first_job.meta.get("stats_results", ([], {}))
+            first_job_meta = await get_job_meta(first_job)
+            batches, stats = first_job_meta.get("stats_results", ([], {}))
             return (batches, stats)
         except:
             return ([], {})
@@ -864,9 +916,20 @@ class QueryInfo:
         If no batch is predicted to have enough results, pick the smallest
         available (so more results go to the frontend faster).
         """
-        first_batch = self.all_batches[0]
-        if not previous_batch or len(self.done_batches) == 0:
-            return first_batch
+        # Sort the done batches by the order in which they were sent:
+        # get_lines_batch(batch) return (previous_lines,batch_lines)
+        sorted_done_batches = sorted(
+            [b for b in self.done_batches], key=lambda b: self.get_lines_batch(b)[0]
+        )
+
+        # First batch of the request
+        if not previous_batch:
+            # If no batches done at all: just use the first one
+            if not sorted_done_batches:
+                return self.all_batches[0]
+            first_done_batch = sorted_done_batches[0]
+            # If some batches are done, make sure to use the first one
+            return next(b for b in self.all_batches if b[0] == first_done_batch)
 
         # return the batch after 'previous' in done_batches if it's in there
         list_done_batches = [[b, n] for b, n in self.done_batches.items()]
@@ -918,7 +981,8 @@ class QueryInfo:
         The class Request already implements utmost recency
         """
         reqs: list[Request] = []
-        for rid in self.qi["requests"]:
+        requests = self.qi["requests"] or []
+        for rid in requests:
             try:
                 reqs.append(Request(self._connection, {"id": rid}))
             except:
@@ -993,15 +1057,19 @@ class QueryInfo:
         except:
             stats_batches, stats_results = [], {}
         new_stats_batches = [b for b in stats_batches] + [batch_name]
-        meta_json: dict = self.meta_json
-        post_processes: dict = self.post_processes
+        # No need to constantly access meta_json and post_processes as RedisDict's
+        meta_json: dict = (
+            self.meta_json.to_dict()
+            if isinstance(self.meta_json, RedisDict)
+            else self.meta_json
+        )
+        post_processes: dict = (
+            self.post_processes.to_dict()
+            if isinstance(self.post_processes, RedisDict)
+            else self.post_processes
+        )
         batch_hash, _ = self.query_batches[batch_name]
         res: list = self.get_from_cache(batch_hash)
-        # lines_so_far, n_res = self.get_lines_batch(batch_name)
-        # if n_res == 0 or lines_so_far + n_res < offset:
-        #     # Indicate we have processed this batch
-        #     self.set_cache(stats_key, [new_stats_batches, stats_results])
-        #     return
         done_batches = cast(
             list[Batch],
             [
@@ -1009,7 +1077,7 @@ class QueryInfo:
                 for b, n in self.done_batches.items()
             ],
         )
-        _, to_send, _, _, _ = _aggregate_results(
+        _, to_send, _, _, _ = await _aggregate_results(
             res,
             stats_results,
             meta_json,
@@ -1023,7 +1091,7 @@ class QueryInfo:
         self.set_cache(stats_key, [new_stats_batches, new_stats_results])
         return
 
-    async def run_query_on_batch(self, batch) -> str:
+    async def run_query_on_batch(self, batch, ctx: dict = {}) -> str:
         """
         Send and run a SQL query againt the DB
         then update the QueryInfo and Request's accordingly
@@ -1044,10 +1112,10 @@ class QueryInfo:
             lang=self.languages[0] if self.languages else None,
         )
         batch_hash = hasher(sql_query)
-        res = await self.query(batch_hash, sql_query)
+        res = await self.query(batch_hash, sql_query, ctx=ctx)
         res = res if res else []
-        kwic_keys = [str(k) for k in self.kwic_keys]
-        n_res = sum(1 if str(r) in kwic_keys else 0 for r, *_ in res)
+        # n_res can be None if there were no matches -> use 0 instead
+        n_res = next(r[0] for n, r in res if str(n) == "0") or 0
         self.query_batches[batch_name] = (batch_hash, n_res)
         if batch_name not in self.done_batches:
             self.done_batches[batch_name] = batch_n

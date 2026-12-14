@@ -13,20 +13,22 @@ import shutil
 import traceback
 import uuid
 
+from arq.worker import logger as arq_logger
 from dotenv import load_dotenv
 from asyncpg import Connection, Range, Box
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import date, datetime
 from hashlib import md5
 from io import BytesIO
+from redis import Redis
 from typing import Any, cast, TypeAlias
-from rq.registry import FinishedJobRegistry
+from uuid import uuid4
 
 from aiohttp import web
 
-# here we remove __slots__ from these superclasses because mypy can't handle them...
-from redis import Redis as RedisConnection
+from arq import ArqRedis
+from redis.asyncio import Redis as AsyncRedis
 from redis._parsers import _AsyncHiredisParser, _AsyncRESP3Parser  # type: ignore
 from redis.utils import HIREDIS_AVAILABLE
 
@@ -40,15 +42,16 @@ else:
 ParserClass = DefaultParser
 
 from rq.command import PUBSUB_CHANNEL_TEMPLATE
-from rq.connections import get_current_connection
-from rq.job import Job
+
+from arq.jobs import Job, JobDef
 
 from .authenticate import Authentication
 
-# from .callbacks import _general_failure
-from .configure import CorpusConfig, CorpusTemplate
+from .redis import get_shared_redis
 from .typed import (
     Config,
+    CorpusConfig,
+    CorpusTemplate,
     JSON,
     JSONObject,
     MainCorpus,
@@ -63,18 +66,14 @@ from .abstract_query.utils import SQLCorpus, sql_str, literal_sql
 CSV_DELIMITERS = [",", "\t"]
 CSV_QUOTES = ['"', "\b"]
 
-QUERY_TTL = int(os.getenv("QUERY_TTL", 5000))
-
-RESULTS_DIR = os.getenv("RESULTS", "results")
-
 PUBSUB_CHANNEL = PUBSUB_CHANNEL_TEMPLATE % "lcpvian"
-
-PSQL_NAMEDATALEN = int(os.getenv("PSQL_NAMEDATALEN", 64))
 
 TRUES = {"true", "1", "y", "yes"}
 FALSES = {"", "0", "null", "none"}
 
-MESSAGE_TTL = int(os.getenv("REDIS_WS_MESSSAGE_TTL", 5000))
+MESSAGE_TTL = 5000  # re-defined from .env in load_env
+
+MEDIA_EXTENSIONS = ("mp3", "mp4", "wav", "ogg", "png", "jpg", "jpeg", "bmp")
 
 # The query in get_config is complex because we inject the possible values of the global attributes in corpus_template
 CONFIG_SELECT = """
@@ -217,6 +216,8 @@ def load_env() -> None:
     """
     Load .env from ~/lcp/.env if present, otherwise from current dir/dotenv defaults
     """
+    # re-define MESSAGE_TTL here
+    global MESSAGE_TTL
     ENVFILE = ".env.docker" if os.getenv("IS_DOCKER") else ".env"
     current = os.path.join(os.getcwd(), ".env")
     installed_path = os.path.expanduser("~/lcp/.env")
@@ -225,11 +226,13 @@ def load_env() -> None:
         try:
             load_dotenv(installed_path, override=True)
             print(f"Loaded .env from {installed_path}")
+            MESSAGE_TTL = int(os.getenv("REDIS_WS_MESSSAGE_TTL", 5000))
             return None
         except:
             print(f"Could not load {installed_path}...")
     if not loaded:
         load_dotenv(ENVFILE, override=True)
+        MESSAGE_TTL = int(os.getenv("REDIS_WS_MESSSAGE_TTL", 5000))
         print(f"Loaded .env from {current}")
     return None
 
@@ -308,7 +311,8 @@ async def _general_error_handler(
         tb = "".join(traceback.format_tb(exc.__traceback__))
     user = cast(str, request_data.get("user", ""))
     room = cast(str | None, request_data.get("room", None))
-    job = str(exc).split("rq:job:")[-1] if kind == "timeout" else ""
+    # TODO(ARQ_MIGRATION): Update job ID extraction for Arq
+    job = str(exc).split("arq:job:")[-1] if kind == "timeout" else ""
     jso = {
         "user": user,
         "room": room,
@@ -342,29 +346,49 @@ async def handle_bad_request(exc: Exception, request: web.Request) -> None:
     await _general_error_handler(str(exc), exc, request)
 
 
-def _get_redis_obj(connection: RedisConnection, key: str) -> dict[str, Any]:
-    obj = json.loads(connection.get(key) or "{}")
+async def _get_redis_obj(
+    connection: Redis | AsyncRedis | ArqRedis, key: str
+) -> dict[str, Any]:
+    obj_str = "{}"
+    if isinstance(connection, Redis):
+        obj_str = connection.get(key) or "{}"
+    else:
+        payload = await connection.get(key)
+        obj_str = cast(str, payload) or "{}"
+    obj = json.loads(obj_str)
     return obj
 
 
-def _update_redis_obj(
-    connection: RedisConnection,
+async def _update_redis_obj(
+    connection: Redis | AsyncRedis | ArqRedis,
     key: str,
     info: dict[str, Any] = {},
 ) -> dict[str, Any]:
-    obj = json.loads(connection.get(key) or "{}")
+    obj_str = "{}"
+    if isinstance(connection, Redis):
+        obj_str = connection.get(key) or "{}"
+    else:
+        payload = await connection.get(key)
+        obj_str = cast(str, payload) or "{}"
+    obj = json.loads(obj_str)
     for k, v in info.items():
         obj[k] = v
-    connection.set(key, json.dumps(obj, cls=CustomEncoder))
-    connection.expire(key, MESSAGE_TTL)
+    if isinstance(connection, Redis):
+        connection.set(key, json.dumps(obj, cls=CustomEncoder))
+        connection.expire(key, MESSAGE_TTL)
+    else:
+        await connection.set(key, json.dumps(obj, cls=CustomEncoder))
+        await connection.expire(key, MESSAGE_TTL)
     return obj
 
 
-def _get_query_info(
-    connection: RedisConnection, hash: str = "", job: Job | None = None
+async def _get_query_info(
+    connection: Redis | AsyncRedis | ArqRedis,
+    hash: str = "",
 ) -> dict[str, Any]:
     qi_key = f"query_info::{hash}"
-    return _get_redis_obj(connection, qi_key)
+    qi = await _get_redis_obj(connection, qi_key)
+    return qi
 
 
 async def sem_coro(
@@ -482,6 +506,35 @@ async def _set_config(payload: JSONObject, app: web.Application) -> None:
     return None
 
 
+def filter_already_running(record):
+    """
+    Arq logs (normal-activity) "job already running elsewhere" at DEBUG level
+    There can be a whole lot of those, so filter them out
+    """
+    msg = record.getMessage()
+    out = msg.endswith("already running elsewhere")
+    # Also, only print GET requests to /search/ every 10s to prevent flooding
+    out = (
+        out
+        or re.search(r"GET /api/corpora/.+/search/.+/request::", msg) is not None
+        and datetime.now().second % 10 > 0
+    )
+    return not out
+
+
+def configure_logging():
+    """
+    Set level and format of log messages. Call when starting the main app or a worker
+    """
+    logging.basicConfig(
+        format="%(asctime)s %(message)s",
+        datefmt="%m/%d/%Y %I:%M:%S %p",
+        level=logging.DEBUG,
+    )
+    logging.getLogger("aiohttp.access").addFilter(filter_already_running)
+    arq_logger.addFilter(filter_already_running)
+
+
 def _structure_descriptions(descs: dict) -> dict:
     ret: dict = {}
     for k, v in descs.items():
@@ -500,16 +553,6 @@ def _structure_descriptions(descs: dict) -> dict:
         if not ret[k]:
             ret.pop(k)
     return ret
-
-
-@ensure_authorised
-async def refresh_config(request: web.Request) -> web.Response:
-    """
-    Force a refresh of the config via the /config endpoint
-    """
-    qs = request.app["query_service"]
-    job: Job = await qs.get_config(force_refresh=True)
-    return web.json_response({"job": str(job.id)})
 
 
 subtype: TypeAlias = list[dict[str, str]]
@@ -613,25 +656,26 @@ def _row_to_value(
     return cast(CorpusConfig, together)
 
 
-def _get_sent_ids(
-    associated: str | list[str], total: int, offset: int = 0
+async def _get_sent_ids(
+    conn: ArqRedis, associated: str | list[str], total: int, offset: int = 0
 ) -> list[int] | list[str]:
     """
     Helper to format the query to retrieve sentences: get a list of unique sent
     ids needed in order to create KWIC results
     """
-    out: list[int] = []
-    conn = get_current_connection()
-    job = _get_associated_query_job(associated, conn)
-    if job.get_status(refresh=True) in ("stopped", "canceled"):
-        raise Interrupted()
-    if job.result is None:
-        raise Interrupted()
-    if not job.result:
-        return out
-    prev_results = job.result
     seg_ids: set[str | int] = set()
-    query_info = _get_query_info(conn, job=job)
+    out: list[int] = []
+    job = _get_associated_query_job(associated, conn)
+    job_result = await job.result_info()
+    if job.status in ("stopped", "canceled"):
+        raise Interrupted()
+    if job_result is None or job_result.result is None:
+        return out
+    job_info = await job.info()
+    # query jobs are set by do_batch, which always takes the query hash as first argument
+    qhash = cast(JobDef, job_info).args[0]
+    prev_results = job_result.result
+    query_info = await _get_query_info(conn, hash=qhash)
     rs = query_info.get("meta_json", {}).get("result_sets", [])
     kwics = set([i for i, r in enumerate(rs, start=1) if r.get("type") == "plain"])
     counts: Counter[int] = Counter()
@@ -659,75 +703,15 @@ def _get_sent_ids(
 
 def _get_associated_query_job(
     depends_on: str | list[str],
-    connection: "RedisConnection[bytes]",
+    connection: ArqRedis | AsyncRedis,
 ) -> Job:
     """
     Helper to find the query job associated with sent job
     """
     if isinstance(depends_on, list):
         depends_on = depends_on[-1]
-    depended = Job.fetch(depends_on, connection=connection)
+    depended = Job(depends_on, connection)
     return depended
-
-
-def _get_all_jobs_from_hash(
-    hash: str,
-    connection: "RedisConnection[bytes]",
-) -> tuple[list[Job], list[Job], list[Job]]:
-    """
-    Helper to get all the query, sent and meta jobs from a hash
-    """
-    query_jobs: list[Job] = []
-    sent_jobs: list[Job] = []
-    meta_jobs: list[Job] = []
-
-    main_job = Job.fetch(hash, connection=connection)
-    finished_jobs = [
-        Job.fetch(jid, connection=connection)
-        for registry in [
-            FinishedJobRegistry(name=x, connection=connection)
-            for x in ("query", "background")
-        ]
-        + [main_job.finished_job_registry]
-        for jid in registry.get_job_ids()
-    ]
-    for j in finished_jobs:
-        j_kwargs = cast(dict, j.kwargs)
-        if j_kwargs.get("first_job") != hash and j.id != hash:
-            continue
-        if j_kwargs.get("meta_query"):
-            meta_jobs.append(j)
-        elif j_kwargs.get("sentences_query"):
-            sent_jobs.append(j)
-        else:
-            query_jobs.append(j)
-    query_jobs_sorted = sorted(
-        query_jobs, key=lambda j: len(cast(dict, j.kwargs).get("done_batches", []))
-    )
-    return (query_jobs_sorted, sent_jobs, meta_jobs)
-
-
-def _get_prep_segment(
-    segment_id: str, sentence_jobs: list[Job], first_job: Job
-) -> tuple[str, int, list]:
-    try:
-        sid, s_offset, s_tokens = next(
-            r for sj in sentence_jobs for r in sj.result if str(r[0]) == segment_id
-        )
-    except:
-        sid, s_offset, s_tokens = next(
-            (si, so, st)
-            for msg_id in first_job.meta.get("sent_job_ws_messages", {})
-            for si, (so, st) in cast(
-                dict,
-                json.loads(first_job.connection.get(msg_id) or b"{}"),
-            )
-            .get("result", {})
-            .get("-1", {})
-            .items()
-            if str(si) == segment_id
-        )
-    return (sid, s_offset, s_tokens)
 
 
 def _sanitize_corpus_name(corpus_name: str) -> str:
@@ -737,6 +721,8 @@ def _sanitize_corpus_name(corpus_name: str) -> str:
 
 
 def _schema_from_corpus_name(corpus_name: str, project_id: str) -> str:
+    PSQL_NAMEDATALEN = int(os.getenv("PSQL_NAMEDATALEN", 64))
+
     tmp_name = _sanitize_corpus_name(corpus_name)
     while (
         len(tmp_name) > 1
@@ -811,6 +797,68 @@ def _get_iso639_3(lang: str) -> str:
     return ""
 
 
+def _generate_batches(n_batches: int, basename: str, size: int) -> dict[str, int]:
+    """
+    We can create batchnames if we know three things:
+
+    total number of batches
+    the prefix of the table name
+    the total size of the corpus
+    """
+    batches: dict[str, int] = {}
+    if n_batches < 2:
+        named = basename.replace("<batch>", "") + "0"
+        return {named: size}
+    for i in range(1, n_batches):
+        if i + 1 == n_batches and n_batches > 1:
+            name = "rest"
+        else:
+            name = str(i)
+        batch = basename.replace("<batch>", name)
+        size = int(size / 2 if name != "rest" else size)
+        batches[batch] = int(size)
+    return batches
+
+
+def _get_batches(config: CorpusConfig) -> dict[str, int]:
+    """
+    Get a dict of batch_name: size for a given corpus
+    """
+    batches: dict[str, int] = {}
+    counts: dict[str, int] = config.get("token_counts", {})
+    try:
+        mapping = (
+            config.get("mapping", {}).get("layer", {}).get(config.get("token", ""))
+        )
+    except (KeyError, TypeError):
+        return counts
+    if not mapping:
+        return counts
+    if "partitions" in mapping:
+        for lang, details in mapping["partitions"].items():
+            basename = details["relation"]
+            if "<language>" in basename:
+                basename = basename.replace("<language>", lang)
+            count_key = basename.replace("<batch>", "0").lower()
+            size = next(v for k, v in counts.items() if k.lower() == count_key)
+            n_batches = details["batches"]
+            more = _generate_batches(n_batches, basename, size)
+            batches.update(more)
+    else:
+        n_batches = mapping["batches"]
+        name = mapping["relation"]
+        count_key = name.replace("<batch>", "0").lower()
+        try:
+            size = next(v for k, v in counts.items() if k.lower() == count_key)
+        except:
+            size = sum(v for v in counts.values())
+        more = _generate_batches(n_batches, name, size)
+        batches.update(more)
+    if not batches:
+        return counts
+    return batches
+
+
 def _determine_language(batch: str) -> str | None:
     """
     Helper to find language from batch
@@ -880,7 +928,7 @@ def _get_all_attributes(layer: str, config: Any, lang: str = "") -> dict:
     if partitions:
         if lang and lang not in partitions:
             return ret
-        lkey = f"{layer}:{lang}"
+        lkey = f"{layer}@{lang}"
         if lang and lkey in config["layer"]:
             ret.update({k: v for k, v in _get_all_attributes(lkey, config).items()})
         if not lang:
@@ -888,7 +936,7 @@ def _get_all_attributes(layer: str, config: Any, lang: str = "") -> dict:
                 {
                     k: v
                     for lg in partitions
-                    for k, v in _get_all_attributes(f"{layer}:{lg}", config).items()
+                    for k, v in _get_all_attributes(f"{layer}@{lg}", config).items()
                 }
             )
     return ret
@@ -943,35 +991,38 @@ def _sign_payload(
         payload.pop("to_export", None)
 
 
-def _sharepublish_msg(message: JSONObject | str | bytes, msg_id: str) -> None:
+def msg_id_for_pub() -> str:
+    uid = uuid4()
+    return f"pubsub::msg::{uid}"
+
+
+async def _sharepublish_msg(message: JSONObject | str | bytes, msg_id: str) -> None:
     """
     Connect to the shared redis instance (if it exists) and call _publish_msg on it
     """
-    redis_shared_db_index = int(os.getenv("REDIS_SHARED_DB_INDEX", -1))
-    redis_shared_url = os.getenv(
-        "REDIS_SHARED_URL", os.getenv("REDIS_URL", "redis://localhost:6379")
-    )
+    shared_connection = get_shared_redis()
 
-    full_url = (
-        redis_shared_url
-        if redis_shared_db_index < 0
-        else f"{redis_shared_url}/{redis_shared_db_index}"
-    )
-    shared_connection = RedisConnection.from_url(full_url)
-    _publish_msg(shared_connection, message, msg_id)
+    await _publish_msg(shared_connection, message, msg_id)
 
 
-def _publish_msg(
-    connection: "RedisConnection[bytes]", message: JSONObject | str | bytes, msg_id: str
+async def _publish_msg(
+    connection: ArqRedis | AsyncRedis | Redis,
+    message: JSONObject | str | bytes,
+    msg_id: str,
 ) -> None:
     """
     Store a message with msg_id as key, and notify listener
     """
     if not isinstance(message, (str, bytes)):
         message = json.dumps(message, cls=CustomEncoder)
-    connection.set(msg_id, message)
-    connection.expire(msg_id, MESSAGE_TTL)
-    connection.publish(PUBSUB_CHANNEL, json.dumps({"msg_id": msg_id}))
+    if isinstance(connection, Redis):
+        connection.set(msg_id, message)
+        connection.expire(msg_id, MESSAGE_TTL)
+        connection.publish(PUBSUB_CHANNEL, json.dumps({"msg_id": msg_id}))
+    else:
+        await connection.set(msg_id, message)
+        await connection.expire(msg_id, MESSAGE_TTL)
+        await connection.publish(PUBSUB_CHANNEL, json.dumps({"msg_id": msg_id}))
     return None
 
 
@@ -1425,3 +1476,21 @@ def get_pending_invites(request: web.Request, subscriptions: list) -> dict:
             "emails": existing_invites,
         }
     return ret
+
+
+def move_media_files(cpath: str, corpus_dir: str) -> None:
+    UPLOADS_PATH = os.getenv("TEMP_UPLOADS_PATH", "uploads")
+    source_path = os.path.join(UPLOADS_PATH, cpath)
+    media_path = os.environ.get("UPLOAD_MEDIA_PATH", "media")
+    dest_path = os.path.join(media_path, corpus_dir)
+    print(f"Moving media files from {source_path} to {dest_path}")
+    if not os.path.exists(dest_path):
+        os.makedirs(dest_path)
+    for f in os.listdir(source_path):
+        print("File in cpath", f)
+        if not str(f).endswith(MEDIA_EXTENSIONS):
+            continue
+        basename = os.path.basename(f)
+        shutil.move(
+            os.path.join(source_path, basename), os.path.join(dest_path, basename)
+        )

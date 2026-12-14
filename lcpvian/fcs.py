@@ -88,19 +88,20 @@ async def _check_request_complete(
     request_ids: dict[str, dict],
     requested: int,
 ):
-    while 1:
-        await asyncio.sleep(0.5)
+    complete = False
+    while not complete:
+        await asyncio.sleep(0.1)
         if not qi.has_request(request):
             request_ids[request.id]["done"] = True
-            break
+            complete = True
         n_results = sum(
             len(app["query_buffers"].get(rid, {}).get("1", []))
             for rid, rprops in request_ids.items()
             if rprops.get("done")
         )
         if n_results >= requested:
-            qi.stop_request(request)
-            break
+            await qi.stop_request(request)
+            complete = True
     return
 
 
@@ -263,7 +264,7 @@ async def search_retrieve(
                 if queryType == "cql"
                 else textsearch_to_json(query, conf)
             )
-            req, qi, job = process_query(
+            req, qi, job = await process_query(
                 app,
                 {
                     "appType": "lcp",

@@ -1,5 +1,6 @@
 """
 Endpoints for multimodal document/document ids fetching
+and corresponding Arq tasks
 """
 
 import os
@@ -8,7 +9,10 @@ from aiohttp import web
 from typing import Sequence, Any, cast
 
 from .typed import Config, JSONObject
-from .utils import push_msg
+from .utils import (
+    push_msg,
+)
+from .tasker import enqueue
 
 RESULTS_USERS = os.environ.get("RESULTS_USERS", os.path.join("results", "users"))
 
@@ -39,10 +43,20 @@ async def document(request: web.Request) -> web.Response:
 
     corpus_conf = request.app["config"][str(corpus)]
     schema = corpus_conf["schema_path"]
-    job = request.app["query_service"].document(
-        schema, corpus, doc_id, user, room, corpus_conf
+    job = await enqueue(
+        "document.document",
+        schema,
+        corpus,
+        doc_id,
+        user,
+        room,
+        corpus_conf,
+        queue="query",
     )
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)
 
 
@@ -93,10 +107,20 @@ async def image_annotations(request: web.Request) -> web.Response:
     ), ValueError(
         f"Could not find a layer named {layer} with an image attribute in this corpus."
     )
-    job = request.app["query_service"].image_annotations(
-        corpus_conf, layer, ids, xy_box, user, room
+    job = await enqueue(
+        "document.image_annotations",
+        corpus_conf,
+        layer,
+        ids,
+        xy_box,
+        user,
+        room,
+        queue="query",
     )
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)
 
 
@@ -124,6 +148,7 @@ async def annotations(request: web.Request) -> web.Response:
     rang = request_data["range"]
     lang = request_data["language"]
     limit = request_data.get("limit", -1)
+    stream = int(request_data.get("stream", -1))
 
     room: str | None = request_data.get("room")
     user: str = request_data.get("user", "")
@@ -136,10 +161,23 @@ async def annotations(request: web.Request) -> web.Response:
         raise PermissionError("This user is not authorized to access this corpus")
 
     corpus_conf = request.app["config"][str(corpus)]
-    job = request.app["query_service"].annotations(
-        corpus_conf, anchor, rang, str(corpus), lang, limit, user, room
+    job = await enqueue(
+        "document.annotations",
+        corpus_conf,
+        anchor,
+        rang,
+        str(corpus),
+        lang,
+        limit,
+        stream,
+        user,
+        room,
+        queue="query",
     )
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)
 
 
@@ -179,8 +217,19 @@ async def clip_media(request: web.Request) -> web.Response:
 
     corpus_conf = request.app["config"][str(corpus)]
 
-    job = request.app["query_service"].clip_media(corpus_conf, span, doc_id, user, room)
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    job = await enqueue(
+        "document.clip_media",
+        corpus_conf,
+        span,
+        doc_id,
+        user=user,
+        room=room,
+        queue="background",
+    )
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)
 
 
@@ -235,6 +284,7 @@ async def document_ids(request: web.Request) -> web.Response:
     kind: str = request_data.get("kind", "audio")
     language: str = request_data.get("language", "")
     limit: int = int(request_data.get("limit", -1))
+    stream: int = int(request_data.get("stream", -1))
 
     if not authenticator.check_corpus_allowed(
         corpus_id,
@@ -243,8 +293,9 @@ async def document_ids(request: web.Request) -> web.Response:
     ):
         raise PermissionError("This user is not authorized to access this corpus")
 
-    if "doc_ids" not in config[corpus_id]:
-        job = request.app["query_service"].document_ids(
+    if "doc_ids" not in config[corpus_id] or stream > 0:
+        job = await enqueue(
+            "document.document_ids",
             schema,
             int(corpus_id),
             user,
@@ -253,8 +304,13 @@ async def document_ids(request: web.Request) -> web.Response:
             kind=kind,
             language=language,
             limit=limit,
+            stream=stream,
+            queue="query",
         )
-        info: dict[str, str] = {"status": "started", "job": job.id}
+        info: dict[str, str] = {
+            "status": "started",
+            "job": "" if job is None else job.job_id,
+        }
         return web.json_response(info)
 
     job_id: str

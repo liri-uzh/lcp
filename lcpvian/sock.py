@@ -38,14 +38,14 @@ from redis.asyncio.client import PubSub
 from redis.exceptions import ConnectionError
 
 
-from .configure import _get_batches, CorpusConfig
+from .utils import _get_batches
 from .email import send_email
 from .query_service import QueryService
 from .query_classes import QueryInfo, Request
 from .utils import push_msg
 from .validate import validate
-
-from .typed import JSON, JSONObject, RedisMessage, Websockets
+from .tasker import enqueue
+from .typed import CorpusConfig, JSONObject, RedisMessage, Websockets
 from .utils import (
     PUBSUB_CHANNEL,
     _filter_corpora,
@@ -55,22 +55,29 @@ from .utils import (
 
 MESSAGE_TTL = os.getenv("REDIS_WS_MESSSAGE_TTL", 5000)
 QUERY_TTL = os.getenv("QUERY_TTL", 5000)
+PUBSUB_PROCESSED = "__pubsub::msg::processed__"
+
+
+def _mark_msg_as_processed(app: web.Application, msg_id: str, payload: dict):
+    payload[PUBSUB_PROCESSED] = 1
+    app["redis"].set(msg_id, json.dumps(payload))
+    app["redis"].expire(msg_id, MESSAGE_TTL)
 
 
 async def _process_message(
     message: RedisMessage, channel: PubSub, app: web.Application
-) -> None:
+) -> bool | None:
     """
     Check that a WS message contains data, and is not a subscribe message,
     then handle it if so.
     """
     await asyncio.sleep(0.1)
     if not message or not isinstance(message, dict):
-        return
+        return None
     if message.get("type", "") == "subscribe":
-        return
+        return None
     if not message.get("data"):
-        return
+        return None
     data = json.loads(cast(bytes, message["data"]))
     if "msg_id" in data:
         raw: bytes = app["redis"].get(data["msg_id"])
@@ -79,24 +86,40 @@ async def _process_message(
         if not raw:
             return None
         payload: JSONObject = json.loads(raw)
+        if payload.get(PUBSUB_PROCESSED):
+            return None
         if "callback_query" in payload:
             qi_hash: str = str(payload["hash"])
             qi = QueryInfo(qi_hash, app["redis"])
-            async with asyncio.TaskGroup() as group:
-                for req in qi.requests:
-                    group.create_task(req.respond(app, payload))
+            responses: list = [req.respond(app, payload) for req in qi.requests]
+            await asyncio.gather(*responses)
+            _mark_msg_as_processed(app, data["msg_id"], payload)
         if "user" in data or "room" in data:
             # If the incoming data contains fresher information than from redis memory,
             # (as determined by the presence of a user/room in data)
             # then sign the payload with the information contained in data
             _sign_payload(payload, data)
-        payload["status"] = data.get("status", payload.get("status", ""))
         if not payload or not isinstance(payload, dict):
-            return
+            # Mark the message as processed
+            _mark_msg_as_processed(app, data["msg_id"], payload)
+            return True  # processed
+        payload["status"] = data.get("status", payload.get("status", ""))
     else:
         payload = data
-    await _handle_message(payload, channel, app)
-    return None
+    processed = await _handle_message(payload, channel, app)
+    return processed
+
+
+async def drain_missed_messages(channel: PubSub, app: web.Application) -> None:
+    keys = app["redis"].keys("pubsub::msg::*")
+    processes: list[Coroutine[Any, Any, bool | None]] = []
+    for key in keys:
+        data = {"msg_id": cast(bytes, key).decode()}
+        message: RedisMessage = {"data": json.dumps(data).encode("utf-8")}
+        processes.append(_process_message(message, channel, app))
+    process_results = await asyncio.gather(*processes)
+    processed = [pr for pr in process_results if pr]
+    logging.debug(f"Processed {len(processed)} missed messages")
 
 
 async def handle_redis_response(
@@ -138,10 +161,10 @@ async def handle_redis_response(
                 await asyncio.sleep(app["redis_pubsub_limit_sleep"])
 
     except asyncio.TimeoutError as err:
-        print(f"Warning: timeout in websocket listener ({err})")
+        logging.warning(f"Warning: timeout in websocket listener ({err})")
     except asyncio.CancelledError as err:
         tb = traceback.format_exc()
-        print(f"Canceled redis handler: {err}\n\n{tb}")
+        logging.debug(f"Canceled redis handler: {err}\n\n{tb}")
     except Exception as err:
         formed = traceback.format_exc()
         print(f"Error: {str(err)}\n{formed}")
@@ -163,17 +186,18 @@ async def listen_to_redis(
         try:
             async with app[ainstance].pubsub() as channel:
                 await channel.subscribe(PUBSUB_CHANNEL)
+                await drain_missed_messages(channel, app)
                 await handle_redis_response(channel, app, test=test)
         except ConnectionError as err:
-            print("Connection error in listen_to_redis", err)
+            logging.debug(f"Connection error in listen_to_redis: {err}")
         except KeyboardInterrupt:
             pass
         except Exception as err:
             raise err
         try:
-            print("Attempt unsubscribe")
+            logging.debug("Attempt unsubscribe")
             await channel.unsubscribe(PUBSUB_CHANNEL)
-            print("unsubscribe success")
+            logging.debug("unsubscribe success")
         except:
             pass
         try:
@@ -205,10 +229,17 @@ async def _handle_error(
 
 async def _handle_message(
     payload: JSONObject, channel: PubSub, app: web.Application
-) -> None:
+) -> None | bool:
     """
     Build a message, do any extra needed actions and send on to the right websocket(s)
     """
+    if payload.get(PUBSUB_PROCESSED):
+        return None
+
+    # Mark the message as processed
+    if "msg_id" in payload:
+        _mark_msg_as_processed(app, str(payload["msg_id"]), payload)
+
     authenticator = app["auth_class"](app)
 
     user = cast(str, payload.get("user", ""))
@@ -240,7 +271,6 @@ async def _handle_message(
         action not in errors
         and "msg_id" in payload
         and "no_restart" not in payload
-        and app["_use_cache"]
         # and False
     ):
         uu = payload["msg_id"]
@@ -249,7 +279,9 @@ async def _handle_message(
         app["redis"].expire(uu, MESSAGE_TTL)
 
     if action == "export_complete":
-        await app["query_service"].get_export_notifs(hash=payload.get("hash", ""))
+        await enqueue(
+            "export.export_notifs", ehash=payload.get("hash", ""), queue="internal"
+        )
         if email := payload.get("email"):
             fn = payload.get("filename", "")
             message = f"""Hello,<br><br>
@@ -259,15 +291,23 @@ Kind Regards<br><br>
 LCP"""
             send_email(str(email), f"SwissdoxViz export complete for {fn}", message)
 
-        return
+        return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
     # for document ids request, we also add this information to config
     # so that on subsequent requests we can just fetch it from there
     if action == "document_ids":
-        app["config"][str(payload["corpus_id"])]["doc_ids"] = [
-            payload["job"],
-            payload["document_ids"],
-        ]
+        corpus_config: dict = app["config"][str(payload["corpus_id"])]
+        doc_ids: list[str | dict] = cast(
+            list[str | dict],
+            corpus_config.get("doc_ids")
+            or [
+                payload["job"],
+                payload["document_ids"],
+            ],
+        )
+        doc_ids_dict = cast(dict, doc_ids[1])
+        doc_ids_dict.update(cast(dict, payload["document_ids"]))
+        corpus_config["doc_ids"] = doc_ids
 
     to_submit: None | Coroutine[None, None, web.Response] = None
 
@@ -279,24 +319,27 @@ LCP"""
             skip=None,
             just=(room, user),
         )
-        return None
+        return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
     if action in errors:
         await _handle_error(app, user, room, payload)
-        return None
+        return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
     # handle configuration message
     if action == "set_config":
-        return await _set_config(payload, app)
+        await _set_config(payload, app)
+        return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
     if action == "export_notifs":
         room = ""
-        for rid, users in app["websockets"].items():
-            for _, uid in users:
-                if uid != user:
-                    continue
-                room = rid
-                break
+        while user and not room:
+            await asyncio.sleep(0.1)
+            for rid, users in app["websockets"].items():
+                for _, uid in users:
+                    if uid != user:
+                        continue
+                    room = rid
+                    break
         if room:
             await push_msg(
                 app["websockets"],
@@ -305,7 +348,7 @@ LCP"""
                 skip=None,
                 just=(room, user),
             )
-        return
+        return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
     # handle the final stage of a corpus being uploaded.
     # - add the corpus to config
@@ -332,7 +375,7 @@ LCP"""
     if to_submit is not None:
         await to_submit
 
-    return None
+    return payload.get(PUBSUB_PROCESSED) == 1  # processed
 
 
 async def sock(request: web.Request) -> web.WebSocketResponse:
@@ -369,7 +412,7 @@ async def _handle_sock(
     Handle an incoming message based on its `action`
 
     * validate queries
-    * query has enough results, so stop it (in simultaneous mode only)
+    * query has enough results, so stop it
     * user joins/leaves room
     """
     qs: QueryService = app["query_service"]
@@ -416,7 +459,7 @@ async def _handle_sock(
             return None
         currently = len(sockets[session_id])
         if not currently:
-            qs.cancel_running_jobs(user_id, session_id)
+            await qs.cancel_running_jobs(user_id, session_id)
             if session_id:
                 sockets.pop(session_id)
         elif session_id:
@@ -436,7 +479,7 @@ async def _handle_sock(
         if not req:
             return
         qi: QueryInfo = QueryInfo(req.hash, app["redis"])
-        qi.stop_request(req)
+        await qi.stop_request(req)
         # jobs = qs.cancel_running_jobs(user_id, session_id)
         # jobs = list(set(jobs))
         # if jobs:
@@ -455,11 +498,10 @@ async def _handle_sock(
         resp = validate(**payload)
         await push_msg(sockets, session_id, resp, just=ident)
 
-    # used in simultaneous mode only: once FE sees enough results, cancel
     # any other ongoing jobs
     elif action == "enough_results":
         job = payload["job"]
-        jobs = qs.cancel_running_jobs(user_id, session_id, base=job)
+        jobs = await qs.cancel_running_jobs(user_id, session_id, base=job)
         jobs = list(set(jobs))
         response = {
             "status": "stopped",

@@ -31,14 +31,11 @@ the kwic line from matching token ids plus the relevant prepared_segment.
 import operator
 
 from collections import defaultdict
-from collections.abc import Sequence
-from typing import Any, cast
-
-from redis import Redis as RedisConnection
-from rq.job import Job
+from typing import Any, Callable, cast
 
 from .typed import (
     Batch,
+    JSONObject,
     QueryMeta,
     RawSent,
     ResultSents,
@@ -46,7 +43,6 @@ from .typed import (
     Results,
     Sentence,
 )
-from .utils import _get_associated_query_job
 
 OPS = {
     "<": operator.lt,
@@ -60,10 +56,22 @@ OPS = {
 }
 
 
+def fn_stat_type(stat_type: str) -> Callable:
+    fn: Callable = lambda x, y: x + y
+    if stat_type == "min":
+        fn = lambda x, y: min(x, y)
+    if stat_type == "max":
+        fn = lambda x, y: max(x, y)
+    if stat_type == "average":
+        # This is horribe, should be revised to retrive N from existing (i.e. update SQL too)
+        fn = lambda x, y: x + y / 2
+    return fn
+
+
 def _prepare_existing(
     res: Results, kwics: set[int], colls: set[int], result_set: list
-) -> dict[int, dict[str, tuple[int, float]]]:
-    out: dict[int, Any] = {}
+) -> dict[int, dict[str | tuple, Any]]:
+    out: dict[int, dict[str | tuple, Any]] = {}
     for k, v in res.items():
         k = int(k)
         if k < 1 or k in kwics:
@@ -73,6 +81,7 @@ def _prepare_existing(
         v = cast(list, v)
         if k in colls:
             for text, total, e in v:
+                text = str(text)
                 if text not in out[k]:
                     out[k][text] = (total, e)
                 else:
@@ -86,14 +95,17 @@ def _prepare_existing(
                 attrs_to_pass = attrs
                 if r[0] in (True, "True"):
                     attrs_to_pass = total_info
-                body, totals_this_batch = _body_totals(r, attrs_to_pass)
+                body, stats_this_batch, types_stats = _body_stats(r, attrs_to_pass)
                 # body = r[:-1]
                 tk = tuple(body)
                 if tk not in out[k]:
-                    out[k][tk] = [0 for _ in totals_this_batch]
+                    out[k][tk] = [
+                        0 if types_stats[n] == "aggregate" else x
+                        for n, x in enumerate(stats_this_batch)
+                    ]
                 out[k][tk] = [
-                    out[k][tk][n] + totals_this_batch[n]  # type: ignore
-                    for n, _ in enumerate(totals_this_batch)
+                    fn_stat_type(types_stats[n])(out[k][tk][n], stats_this_batch[n])
+                    for n, _ in enumerate(stats_this_batch)
                 ]
     return out
 
@@ -119,22 +131,27 @@ def _unfold(exist: dict, kwics: set[int], colls: set[int]) -> Results:
     return out
 
 
-def _body_totals(rest: list, attrs: list[dict]) -> tuple[list, list[int]]:
+def _body_stats(rest: list, attrs: list[dict]) -> tuple[list, list[float], list[str]]:
     """
     Called only for stats/frequency
     """
     # Include first rest entry (True/False) in the body
     attrs = [{"type": "totals"}, *attrs]
+    stats_types = ("aggregate", "min", "max", "average", "standard")
     body = cast(
-        list, [str(x) for n, x in enumerate(rest) if attrs[n]["type"] != "aggregate"]
+        list,
+        [str(x) for n, x in enumerate(rest) if attrs[n]["type"] not in stats_types],
     )
-    totals_this_batch = [
-        x for n, x in enumerate(rest) if attrs[n]["type"] == "aggregate"
+    stats_this_batch = [
+        float(x) for n, x in enumerate(rest) if attrs[n]["type"] in stats_types
     ]
-    return body, totals_this_batch
+    types_stats = [
+        attrs[n]["type"] for n, _ in enumerate(rest) if attrs[n]["type"] in stats_types
+    ]
+    return body, stats_this_batch, types_stats
 
 
-def _aggregate_results(
+async def _aggregate_results(
     result: list,
     existing: Results,
     meta_json: QueryMeta,
@@ -158,7 +175,9 @@ def _aggregate_results(
     minus_one: ResultsValue = existing.get(-1, cast(ResultsValue, {}))
     zero: ResultsValue = existing.get(0, cast(ResultsValue, {}))
 
-    precalcs: dict = _prepare_existing(existing, kwics, colls, rs)
+    precalcs: dict[int, dict[str | tuple, Any]] = _prepare_existing(
+        existing, kwics, colls, rs
+    )
 
     for line in result:
         key = int(line[0])
@@ -185,13 +204,20 @@ def _aggregate_results(
         attrs: list[dict] = cast(dict, rs[key - 1]).get("attributes", [])
         if rest[0] in (True, "True"):
             attrs = cast(dict, rs[key - 1]).get("total", [])
-        body, totals_this_batch = _body_totals(rest, attrs)
+        body, stats_this_batch, types_stats = _body_stats(rest, attrs)
         # need_update = body in precalcs[key]
         preexist = precalcs[key].get(
-            tuple(body), [0 for n, _ in enumerate(totals_this_batch)]
+            tuple(body),
+            [
+                # for aggregate: default to 0; otherwise (min, max) use current value
+                0 if types_stats[n] == "aggregate" else x
+                for n, x in enumerate(stats_this_batch)
+            ],
         )
+        # TODO: this adds numbers for all types, but it should only do so for aggregates
         combined = [
-            preexist[n] + totals_this_batch[n] for n, _ in enumerate(totals_this_batch)
+            fn_stat_type(types_stats[n])(preexist[n], stats_this_batch[n])
+            for n, _ in enumerate(stats_this_batch)
         ]
         precalcs[key][tuple(body)] = combined
         counts[key] = combined
@@ -200,7 +226,7 @@ def _aggregate_results(
     existing[-1] = minus_one
     existing[0] = zero
 
-    results_to_send = _apply_filters(existing, post_processes)
+    results_to_send = _apply_filters(existing, post_processes, rs)
 
     show_total = bool(kwics) or (not kwics and len(freqs) == 1)
 
@@ -302,57 +328,6 @@ def _format_kwics(
     return out
 
 
-def _get_all_sents(
-    job: Job,
-    query_info: dict,
-    meta_json: QueryMeta,
-    max_kwic: int,
-    current_lines: int,
-    full: bool,
-    connection: RedisConnection,
-) -> Results:
-    """
-    Combine all sent jobs into one -- only done at the end of a `full` query
-    """
-    sen: ResultSents = {}
-    out: Results = {0: meta_json, -1: sen}
-    is_first = True
-    got: Results
-    for jid in query_info["_sent_jobs"]:
-        j = job if job.id == jid else Job.fetch(jid, connection=connection)
-        jk = cast(dict, j.kwargs)
-        dep = _get_associated_query_job(jk["depends_on"], connection)
-        resume = jk.get("resume", False)
-        offset = jk.get("offset", 0) if resume else -1
-        needed = jk.get("needed", -1)
-        got = _format_kwics(
-            dep.result,
-            meta_json,
-            j.result,
-            needed,
-            is_first,
-            offset,
-            0,
-            0,
-            full,
-        )
-        if got.get(-1):
-            sents = cast(dict, out[-1])
-            sents.update(cast(dict, got[-1]))
-        for k, v in got.items():
-            if k < 1:
-                continue
-            if k not in out:
-                out[k] = []
-            add_to = cast(list, out[k])
-            add_to += cast(list, v)
-
-    if max_kwic > 0:
-        out = _limit_kwic_to_max(out, current_lines, max_kwic)
-
-    return out
-
-
 def _limit_kwic_to_max(to_send: Results, current_lines: int, max_kwic: int) -> Results:
     """
     Do not allow too many KWIC results to go to FE
@@ -399,7 +374,9 @@ def _make_filters(
     return out
 
 
-def _apply_filters(results_so_far: Results, post_processes: dict[int, Any]) -> Results:
+def _apply_filters(
+    results_so_far: Results, post_processes: dict[int, Any], meta: list[JSONObject]
+) -> Results:
     """
     Take the unioned results and apply any post process functions
     """
@@ -407,7 +384,9 @@ def _apply_filters(results_so_far: Results, post_processes: dict[int, Any]) -> R
         return results_so_far
     out: Results = {}
     post = _make_filters(post_processes)
+    attrs_per_k = {str(n + 1): m.get("attributes") or [] for n, m in enumerate(meta)}
     for k, v in results_so_far.items():
+        kattrs = cast(list[JSONObject], attrs_per_k.get(str(k)) or [])
         for key, filters in post.items():
             if not filters:
                 continue
@@ -416,15 +395,32 @@ def _apply_filters(results_so_far: Results, post_processes: dict[int, Any]) -> R
             if int(k) != int(key):
                 continue
             for name, op, num in filters:
-                v = _apply_filter(cast(list, v), name, op, num)
+                v = _apply_filter(cast(list, v), name, op, num, kattrs)
         out[k] = v
     return out
 
 
-def _apply_filter(result: list, name: str, op: str, num: int | str | float) -> list:
+def _apply_filter(
+    result: list,
+    name: str,
+    op: str,
+    num: int | str | float,
+    attributes: list[JSONObject],
+) -> list:
     """
     Apply a single filter to a group of results, returning only those that match
     """
+    # The index of the named function
+    idx = next(
+        (
+            n
+            for n, a in enumerate(attributes)
+            if cast(str, a.get("name") or "").replace(".", "_") == name
+        ),
+        -1,
+    )
+    if idx < 0:
+        return result
     out: list = []
     try:
         num = int(num)
@@ -434,7 +430,7 @@ def _apply_filter(result: list, name: str, op: str, num: int | str | float) -> l
         except:
             raise TypeError(f"The filter value {num} is not a valid numerical value")
     for r in result:
-        total = r[-1]
+        total = r[idx + 1]
         res = OPS[op](total, num)
         if res and r not in out:
             out.append(r)

@@ -22,7 +22,7 @@ export const useUserStore = defineStore("userData", {
     projects: [],
     dataFetched: false,
     debug: false,
-    _ready: null,
+    fetchingData: null,
   }),
   getters: {
     isSuperAdmin() {
@@ -31,7 +31,7 @@ export const useUserStore = defineStore("userData", {
   },
   actions: {
     async fetchUserData() {
-      return httpApi.get(`/settings`).then((r) => {
+      this.fetchingData = httpApi.get(`/settings`).then((r) => {
         this.userData = {
           publicProfiles: {},
           subscription: {subscriptions: []},
@@ -58,13 +58,14 @@ export const useUserStore = defineStore("userData", {
         if (this.userData.user.id === undefined) {
           this.userData.user = {"id": Utils.uuidv4(), "anon": true}
         }
-        this.dataFetched = true
+        this.dataFetched = true;
+        this.fetchingData = null;
       });
     },
     async checkLoaded () {
-      if (this.dataFetched) return
-      if (!this._ready) this._ready = this.fetchUserData().finally(() => (this._ready = null))
-      return this._ready
+      if (this.dataFetched) return;
+      if (this.fetchingData) return this.fetchingData;
+      await this.fetchUserData();
     },
   },
 });

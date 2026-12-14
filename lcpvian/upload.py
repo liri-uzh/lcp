@@ -8,10 +8,10 @@ import base64
 import hashlib
 import json
 import os
-
 import shutil
 import traceback
 
+from arq.jobs import Job
 from datetime import datetime, timedelta
 import tarfile
 from typing import cast, Any, Callable
@@ -20,7 +20,6 @@ from zipfile import ZipFile, is_zipfile
 
 from aiohttp import web, BodyPartReader
 from py7zr import SevenZipFile, is_7zfile
-from rq.job import Job
 
 from .authenticate import Authentication
 from .ddl_gen import generate_ddl
@@ -31,7 +30,10 @@ from .utils import (
     _row_to_value,
     _sanitize_header,
     _load_top_module_file,
+    move_media_files,
 )
+from .redis import get_job_kwargs, get_job_meta, set_job_meta
+from .tasker import enqueue
 
 lcpcli = _load_top_module_file(
     "lcpcli", os.path.join("lcpcli", "lcpcli", "__init__.py")
@@ -39,34 +41,31 @@ lcpcli = _load_top_module_file(
 
 VALID_EXTENSIONS = ("vrt", "csv", "tsv")
 COMPRESSED_EXTENTIONS = ("zip", "tar", "tar.gz", "tar.xz", "7z")
-MEDIA_EXTENSIONS = ("mp3", "mp4", "wav", "ogg", "png", "jpg", "jpeg", "bmp")
-UPLOADS_PATH = os.getenv("TEMP_UPLOADS_PATH", "uploads")
 UPLOAD_TTL = os.getenv("QUERY_TTL", 5000)
+UPLOADS_PATH = os.getenv("TEMP_UPLOADS_PATH", "uploads")
+MEDIA_EXTENSIONS = ("mp3", "mp4", "wav", "ogg", "png", "jpg", "jpeg", "bmp")
 
 
 async def _create_status_check(request: web.Request, job_id: str) -> web.Response:
     """
     What to do when user check status on an upload job
     """
-    qs = request.app["query_service"]
-    job: Job | None = qs.get(job_id)
-    if not job:
-        ret = {"job": job_id, "status": "failed", "error": "Job not found."}
-        return web.json_response(ret)
-    status = job.get_status(refresh=True)
+    job = Job(job_id, redis=request.app["aredis"], _queue_name="background")
+    status = await job.status()
     msg = f"""Please wait: corpus processing in progress..."""
     # project = job.kwargs["project"]
-    if status == "failed":
-        res = job.latest_result()
-        msg = "Error"
-        if res:
-            msg += f": {res.exc_string}"
-    elif status == "finished":
-        msg = f"""Template validated successfully"""
-    kwargs: dict = cast(dict, job.kwargs)
+    if status == "complete":
+        msg = "Template validated successfully"
+    elif status == "in_progress":
+        msg = "In progress"
+    elif status in ("deferred", "queued"):
+        msg = "Planned"
+    else:
+        msg = f"Error: {status}"
+    kwargs = await get_job_kwargs(job)
     ret = {
-        "job": job.id,
-        "status": status,
+        "job": job_id,
+        "status": "finished" if status == "complete" else "failed",
         "info": msg,
         "project": kwargs["project"],
         "project_name": kwargs["project_name"],
@@ -80,34 +79,42 @@ async def _status_check(request: web.Request, job_id: str) -> web.Response:
     """
     What to do when user check status on an upload job
     """
-    qs = request.app["query_service"]
-    job = qs.get(job_id)
-    project = job.args[0]
+    job = Job(job_id, request.app["aredis"])
+    kwargs = await get_job_kwargs(job)
+    project = kwargs.get("project", "")
     progfile = os.path.join(UPLOADS_PATH, project, ".progress.txt")
     progress = _get_progress(progfile)
 
     if not job:
         ret = {"job": job_id, "status": "failed", "error": "Job not found."}
         return web.json_response(ret)
-    status = job.get_status(refresh=True)
+    status = await job.status()
     msg = f"""Please wait: corpus processing in progress..."""
 
-    if status == "failed":
-        msg = f"Error: {str(job.latest_result().exc_string)}"
-    elif status == "finished":
+    if status == "not found":
+        msg = f"Error: {status}"
+    elif status == "complete":
         msg = f"""
         Upload is complete. You should be able to see your
         corpus in the web app. You may need to grant permission to
         other users if you want to allow them to access it.
         """
     ret = {
-        "job": job.id,
-        "status": status,
+        "job": job_id,
+        "status": "finished" if status == "complete" else status,
         "info": " ".join(msg.split()),
         "project": project,
     }
-    if job.result:
-        ret["corpus_id"] = job.result[0]
+    try:
+        result = await job.result()
+        if isinstance(result, str) and result.startswith("Upload failure"):
+            ret["status"] = "failed"
+            ret["error"] = result
+            ret["info"] = result
+        else:
+            ret["corpus_id"] = result[0]
+    except:
+        pass
     if progress:
         ret["progress"] = "/".join(str(x) for x in progress)
     return web.json_response(ret)
@@ -227,8 +234,8 @@ async def _validate_upload_request(
     job: Job
     try:
         payload["job_id"] = job_id
-        job = Job.fetch(job_id, connection=request.app["redis"])
-        kwargs: dict = cast(dict, job.kwargs)
+        job = Job(job_id, redis=request.app["aredis"])
+        kwargs = await get_job_kwargs(job)
         payload["cpath"] = kwargs["path"]
         username = kwargs["user"]
         payload["username"] = username
@@ -238,14 +245,15 @@ async def _validate_upload_request(
     except Exception as e:
         return False, {"error": f"Unauthorized: {str(e)}"}
 
-    if int(headers.get("Upload-Length", 0)) > 100_000_000_000:  # 100GB limit
+    if int(headers.get("Upload-Length", 0)) > 200_000_000_000:  # 200GB limit
         return False, {"error": "File too large"}
 
     payload["filename"] = filename
-    complete_files = job.meta.get("complete_files") or {}
+    job_meta = await get_job_meta(job)
+    complete_files = job_meta.get("complete_files") or {}
     complete_files.setdefault(filename, False)
-    job.meta["complete_files"] = complete_files
-    job.save_meta()
+    job_meta["complete_files"] = complete_files
+    await set_job_meta(job, job_meta)
 
     return True, payload
 
@@ -295,14 +303,14 @@ async def _complete_upload(request: web.Request, payload: dict) -> dict[str, str
                 return {"status": "failed", "error": f"Problem uncompressing {fp}"}
 
     if payload.get("media"):
-        job = Job.fetch(payload.get("job_id") or "", connection=request.app["redis"])
+        job = Job(payload.get("job_id") or "", redis=request.app["aredis"])
         project_id = payload.get("project")
         project_name = payload.get("project_name")
-        ret = {
+        ret: dict[str, str | int] = {
             "status": "finished",
-            "job": job.id,
+            "job": job.job_id,
             "project": str(project_id),
-            "project_name": project_name,
+            "project_name": str(project_name),
         }
         try:
             corpus = {}
@@ -311,12 +319,14 @@ async def _complete_upload(request: web.Request, payload: dict) -> dict[str, str
             if corpus_super and is_super_admin:
                 corpus = request.app["config"][str(corpus_super)]
             else:
-                insert_job = Job.fetch(
-                    job.meta["insert_job"], connection=request.app["redis"]
+                job_meta = await get_job_meta(job)
+                existing_insert_job = Job(
+                    job_meta["insert_job"], redis=request.app["aredis"]
                 )
-                corpus = cast(dict, _row_to_value(insert_job.result))
+                existing_insert_job_result = await existing_insert_job.result()
+                corpus = cast(dict, _row_to_value(existing_insert_job_result))
             ret["corpus_name"] = corpus.get("name", "")
-            _move_media_files(cpath, corpus.get("schema_path", ""))
+            move_media_files(cpath, corpus.get("schema_path", ""))
         except Exception as err:
             ret["status"] = "failed"
             ret["error"] = f"Something went wrong with uploading the media files: {err}"
@@ -331,7 +341,6 @@ async def _complete_upload(request: web.Request, payload: dict) -> dict[str, str
 
     return_data: dict[str, str | int] = {}
 
-    qs = request.app["query_service"]
     kwa = dict(
         gui=False,
         user_data=user_data,
@@ -343,22 +352,31 @@ async def _complete_upload(request: web.Request, payload: dict) -> dict[str, str
     print(f"Uploading data to database: {cpath}")
     username = payload.get("username", "")
     room = payload.get("room", "")
-    insert_job = qs.insert_data(username, cpath, room, **kwa)
-    job = Job.fetch(payload.get("job_id", ""), connection=request.app["redis"])
-    job.meta["complete_files"] = {}  # we're done with the DB files
-    job.meta["insert_job"] = insert_job.id
-    job.save()
+    insert_job = await enqueue(
+        "upload.insert_data",
+        username,
+        cpath,
+        room,
+        queue="background",
+        **cast(dict, kwa),
+    )
+    insert_job_id = "" if insert_job is None else insert_job.job_id
+    job = Job(payload.get("job_id", ""), redis=request.app["aredis"])
+    job_meta = await get_job_meta(job)
+    job_meta["complete_files"] = {}  # we're done with the DB files
+    job_meta["insert_job"] = insert_job_id
+    await set_job_meta(job, job_meta)
     short_url = str(request.url).split("?", 1)[0]
-    suggest_url = f"{short_url}?job={insert_job.id}"
+    suggest_url = f"{short_url}?job={insert_job_id}"
     info = f"Data insertion into the databse has begun. If you want to check the status, POST to:  {suggest_url}"
     return_data.update(
         {
             "status": "started",
-            "job": insert_job.id,
+            "job": insert_job_id,
             "project": payload.get("project", ""),
             "project_name": payload.get("project_name", ""),
             "info": info,
-            "target": f"/monitor_db_insert?job={insert_job.id}",
+            "target": f"/monitor_db_insert?job={insert_job_id}",
         }
     )
 
@@ -367,10 +385,11 @@ async def _complete_upload(request: web.Request, payload: dict) -> dict[str, str
 
 async def _complete_file(request: web.Request, payload: dict) -> dict[str, str | int]:
     filename = payload.get("filename", "")
-    job = Job.fetch(payload.get("job_id", ""), connection=request.app["redis"])
-    complete_files = job.meta.get("complete_files") or {}
+    job = Job(payload.get("job_id", ""), redis=request.app["aredis"])
+    job_meta = await get_job_meta(job)
+    complete_files = job_meta.get("complete_files") or {}
     complete_files[filename] = True
-    job.save_meta()
+    await set_job_meta(job, job_meta)
 
     files_md5 = hashlib.md5(
         "".join(
@@ -386,6 +405,14 @@ async def _complete_file(request: web.Request, payload: dict) -> dict[str, str |
 async def create_upload(request: web.Request) -> web.Response:
     is_valid, payload = await _validate_upload_request(request)
     if not is_valid:
+        try:
+            # try to report the upload as failed in the DB, if the error doesn't prevent this
+            metadata = _parse_tus_metadata(request.headers.get("Upload-Metadata", ""))
+            job = Job(metadata["job_id"], redis=request.app["aredis"])
+            kwargs = await get_job_kwargs(job)
+            await enqueue("upload.error", kwargs["schema_path"])
+        except:
+            pass
         return web.json_response({"error": payload.get("error", "")}, status=403)
 
     upload_id = str(uuid4())
@@ -458,7 +485,7 @@ async def upload_chunk(request: web.Request) -> web.Response:
 
 
 # HEAD /upload/<upload_id>
-async def upload_info(request):
+async def upload_info(request: web.Request) -> web.Response:
     upload_id = request.match_info["upload_id"]
     is_valid, payload = await _validate_upload_request(request, upload_id)
     if not is_valid:
@@ -539,23 +566,6 @@ def _extract_file(
     print(f"Extracting {ext} done!")
     os.remove(path)  # todo: should we do this now?
     print(f"Deleted: {path}")
-
-
-def _move_media_files(cpath: str, corpus_dir: str) -> None:
-    print("Moving media files")
-    media_path = os.environ.get("UPLOAD_MEDIA_PATH", "media")
-    dest_path = os.path.join(media_path, corpus_dir)
-    if not os.path.exists(dest_path):
-        os.makedirs(dest_path)
-    source_path = os.path.join(UPLOADS_PATH, cpath)
-    for f in os.listdir(source_path):
-        print("File in cpath", f)
-        if not str(f).endswith(MEDIA_EXTENSIONS):
-            continue
-        basename = os.path.basename(f)
-        shutil.move(
-            os.path.join(source_path, basename), os.path.join(dest_path, basename)
-        )
 
 
 async def make_schema(request: web.Request) -> web.Response:
@@ -712,25 +722,27 @@ async def make_schema(request: web.Request) -> web.Response:
     with open(os.path.join(directory, "_data.json"), "w") as fo:
         json.dump(pieces, fo)
 
-    job = request.app["query_service"].create(
+    job = await enqueue(
+        "upload.create",
         pieces["create"],
-        project=proj_id,
-        path=corpus_path,
-        schema_name=schema_name,
         user=user_id,
         room=room,
-        # drops=drops,
+        project=proj_id,
         project_name=existing_project["title"],
         corpus_name=corpus_name,
+        schema_path=schema_name,  # save in kwargs for reference
+        path=corpus_path,  # save in kwargs for reference
+        queue="background",
     )
+    job_id = "" if job is None else job.job_id
     return web.json_response(
         {
             "status": "started",
-            "job": job.id,
+            "job": job_id,
             "project": proj_id,
             "schema": schema_name,
             "path": corpus_path,
-            "target": f"/create?job={job.id}",
+            "target": f"/create?job={job_id}",
             "user_id": user_id,
         }
     )

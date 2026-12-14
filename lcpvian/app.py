@@ -7,6 +7,7 @@ Register URLs and endpoints, add redis, query_service, websockets, etc.
 import importlib
 import logging
 import os
+import traceback
 
 import aiohttp_cors
 import asyncio
@@ -22,13 +23,7 @@ from aiohttp.http_exceptions import LineTooLong
 from aiohttp_catcher import Catcher, catch
 from redis import Redis
 from redis import asyncio as aioredis
-from redis.asyncio.retry import Retry as AsyncRetry
-from redis.backoff import ConstantBackoff
-from redis.exceptions import ConnectionError
-from redis.retry import Retry
 from rq.exceptions import AbandonedJobError, NoSuchJobError
-from rq.queue import Queue
-from rq.registry import FailedJobRegistry
 
 # We should load env before importing anything else
 from .utils import (
@@ -38,13 +33,16 @@ from .utils import (
     handle_bad_request,
     handle_timeout,
     load_env,
-    refresh_config,
+    configure_logging,
 )
+
+from .utils import load_env
 
 load_env()
 
-from .api import list_corprora, get_corpus, search
+from .api import list_corprora, get_corpus, search, get_search
 from .check_file_permissions import check_file_permissions
+from .configure import refresh_config
 from .corpora import (
     corpora,
     corpora_meta_update,
@@ -65,6 +63,7 @@ from .export import download_export
 from .fcs import get_fcs
 
 from .exporter import Exporter as ExporterXML
+from .exporter_csv import Exporter as ExporterCSV
 from .exporter_swissdox import Exporter as ExporterSwissdox
 from .user import user_data
 from .message import get_message
@@ -74,9 +73,11 @@ from .project import project_users_invite, project_users
 from .project import project_users_invitation_remove, project_user_update
 from .query import post_query
 from .query_service import QueryService
+from .redis import get_async_redis, get_sync_redis, get_shared_redis
 from .sock import listen_to_redis, sock, ws_cleanup
 from .store import fetch_queries, store_query, delete_query
 from .swissubase import swissubase_check_api, swissubase_submit
+from .tasker import enqueue
 from .typed import Config, Endpoint, Task, Websockets
 from .upload import (
     make_schema,
@@ -92,10 +93,6 @@ from .video import video
 _LOADER = importlib.import_module(handle_timeout.__module__).__loader__
 C_COMPILED = "SourceFileLoader" not in str(_LOADER)
 SENTRY_DSN: str = os.getenv("SENTRY_DSN", "")
-REDIS_DB_INDEX = int(os.getenv("REDIS_DB_INDEX", 0))
-REDIS_SHARED_DB_INDEX = int(os.getenv("REDIS_SHARED_DB_INDEX", -1))
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
-REDIS_SHARED_URL = os.getenv("REDIS_SHARED_URL", REDIS_URL)
 APP_PORT = int(os.getenv("AIO_PORT", 9090))
 DEBUG = bool(os.getenv("DEBUG", "false").lower() in TRUES)
 
@@ -261,6 +258,11 @@ async def create_app(test: bool = False) -> web.Application:
         ("/api/corpora", "GET", list_corprora),
         ("/api/corpora/{corpus_id}", "GET", get_corpus),
         ("/api/corpora/{corpus_id}/search", "POST", search),
+        (
+            "/api/corpora/{corpus_id}/search/{query_hash}/{request_id}",
+            "GET",
+            get_search,
+        ),
         ("/check-file-permissions", "GET", check_file_permissions),
         ("/config", "POST", refresh_config),
         ("/corpora", "POST", corpora),
@@ -313,88 +315,35 @@ async def create_app(test: bool = False) -> web.Application:
         resources[url] = resource
         cors.add(resource.add_route(method, func))
 
-    redis_url: str = (
-        f"{REDIS_URL}/{REDIS_DB_INDEX}" if REDIS_DB_INDEX > -1 else REDIS_URL
-    )
-    redis_settings = Redis.from_url(redis_url)
-    limit = "client-output-buffer-limit"
-    pubsub_limit = redis_settings.config_get(limit)[limit]
-    redis_settings.quit()
-    _pieces = pubsub_limit.split()
-    sleep_time = int(_pieces[-1]) + 2
-    app.addkey("redis_pubsub_limit_sleep", int, sleep_time)
-    retry_policy: Retry = Retry(ConstantBackoff(sleep_time), 3)
-    async_retry_policy: AsyncRetry = AsyncRetry(ConstantBackoff(sleep_time), 3)
-
     app.addkey(
         "aredis",
         aioredis.Redis,
-        aioredis.Redis.from_url(
-            redis_url,
-            health_check_interval=10,
-            retry_on_error=[ConnectionError],
-            retry=async_retry_policy,
-        ),
+        get_async_redis(),
     )
     app.addkey(
         "redis",
         Redis,
-        Redis.from_url(
-            redis_url,
-            health_check_interval=10,
-            retry_on_error=[ConnectionError],
-            retry=retry_policy,
-        ),
+        get_sync_redis(),
     )
-    app.addkey("exporters", dict, {"xml": ExporterXML, "swissdox": ExporterSwissdox})
+    print("redis", app["redis"])
+    app.addkey(
+        "exporters",
+        dict,
+        {"xml": ExporterXML, "swissdox": ExporterSwissdox, "csv": ExporterCSV},
+    )
 
-    if REDIS_SHARED_DB_INDEX > -1:
-        shared_redis_url: str = f"{REDIS_SHARED_URL}/{REDIS_SHARED_DB_INDEX}"
+    redis_shared_db_index = int(os.getenv("REDIS_SHARED_DB_INDEX", -1))
+    if redis_shared_db_index > -1:
         app.addkey(
             "shared_redis",
             Redis,
-            Redis.from_url(
-                shared_redis_url,
-                health_check_interval=10,
-                retry_on_error=[ConnectionError],
-                retry=retry_policy,
-            ),
+            get_shared_redis(),
         )
-
-    redis = cast(web.Application, app)["redis"]
-
-    # different queues for different kinds of jobs
-    app.addkey("internal", Queue, Queue("internal", connection=redis, job_timeout=-1))
-    app.addkey("query", Queue, Queue("query", connection=redis))
-    app.addkey(
-        "background",
-        Queue,
-        Queue("background", connection=redis, job_timeout=-1),
-    )
-    app.addkey("_use_cache", bool, os.getenv("USE_CACHE", "1").lower() in TRUES)
-
-    # so far unused, we could potentially provide users with detailed feedback by
-    # exploiting the 'failed job registry' provided by RQ.
-    app.addkey(
-        "failed_registry_internal",
-        FailedJobRegistry,
-        FailedJobRegistry(queue=cast(Queue, app["internal"])),
-    )
-    app.addkey(
-        "failed_registry_query",
-        FailedJobRegistry,
-        FailedJobRegistry(queue=cast(Queue, app["query"])),
-    )
-    app.addkey(
-        "failed_registry_background",
-        FailedJobRegistry,
-        FailedJobRegistry(queue=cast(Queue, app["background"])),
-    )
 
     qs: QueryService = QueryService(app)
     app.addkey("query_service", QueryService, qs)
     if not test:
-        await qs.get_config()
+        await enqueue("configure.get_config", force_refresh=False, queue="internal")
     app.addkey("canceled", deque[str], deque(maxlen=99999))
 
     if test:
@@ -409,6 +358,7 @@ async def create_app(test: bool = False) -> web.Application:
 
 async def start_app() -> None:
     try:
+        configure_logging()
         app = await create_app()
         runner = web.AppRunner(app)
         await runner.setup()
@@ -420,7 +370,7 @@ async def start_app() -> None:
     except KeyboardInterrupt:
         return None
     except (asyncio.exceptions.CancelledError, OSError) as err:
-        print(f"Port in use? : {err}")
+        print(f"Port in use? : {err}", traceback.format_exc())
         return None
 
 
@@ -437,7 +387,7 @@ def start() -> None:
     except KeyboardInterrupt:
         print("Application stopped.")
     except (BaseException, OSError) as err:
-        print(f"Port in use? : {err}")
+        print(f"Port in use? : {err}", traceback.format_exc())
     return None
 
 

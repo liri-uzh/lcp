@@ -40,18 +40,20 @@
               scope="row"
               :class="groupIndex == 0 ? 'left-context' : 'middle-context'"
             >
-              <span
-                class="token"
-                v-for="(token, tokenIndex) in item[groupIndex * 2]"
-                :key="`rc-${tokenIndex}`"
-                :class="[
-                  (columnHeaders && token[columnHeaders.indexOf('spaceAfter')] in {0:0} ? 'nospace' : ''),
-                  ...bgCheck(resultIndex, groupIndex, tokenIndex, item, 1)
-                ]"
-                @mousemove="showPopover(token, resultIndex, $event)"
-                @mouseleave="closePopover"
-              >
-                {{ token[formIndex] }}
+              <span>
+                <span
+                  class="token"
+                  v-for="(token, tokenIndex) in (groupIndex == 0 ? [...(item[0]||[])].reverse() : item[groupIndex * 2])"
+                  :key="`rc-${tokenIndex}`"
+                  :class="[
+                    (columnHeaders && token[columnHeaders.indexOf('spaceAfter')] in {0:0} ? 'nospace' : ''),
+                    ...bgCheck(resultIndex, groupIndex, tokenIndex, item, 1)
+                  ]"
+                  @mousemove="showPopover(token, resultIndex, $event)"
+                  @mouseleave="closePopover"
+                >
+                  {{ token[formIndex] }}
+                </span>
               </span>
             </td>
             <td scope="row" class="match-context text-bold">
@@ -201,14 +203,21 @@
 .header-left {
   text-align: right;
 }
+
+
 .left-context {
-  text-align: right;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 0;
-  direction: rtl;
   width: 40%;
-  text-overflow: ellipsis;
+  transform: rotateY(180deg);
+}
+.left-context > span {
+  margin: 0em 1em;
+}
+.left-context > span > span {
+  transform: rotateY(180deg);
 }
 .middle-context {
   white-space: nowrap;
@@ -217,7 +226,7 @@
   max-width: 10vw;
   text-align: center;
 }
-.left-context:before, .middle-context:before {
+.middle-context:before {
     float: right;
     content: attr(data-tail);
 }
@@ -303,9 +312,10 @@ export default {
       let groups = [];
       if (data) {
         let tokenData = JSON.parse(JSON.stringify(data));
-        tokenData = tokenData.splice(1, tokenData.length).sort();
+        if (!(tokenData instanceof Array)) return groups;
         if (initial === true)
           tokenData = tokenData[0][1];
+        tokenData = tokenData.splice(1, tokenData.length).sort();
         groups = tokenData.map(tokenOrArrayOfTokens =>
           tokenOrArrayOfTokens instanceof Array
             ? tokenOrArrayOfTokens
@@ -420,21 +430,19 @@ export default {
           let startIndex = segment.offset;
           let tokens = segment.content;
           let tokenData = this.getGroups([0, ...row[1]]);
-          // Handle sequences (arrays of tokens)
+          this.groups = tokenData;
+          // Handle sequences (arrays of token IDs)
           let expandedTokenData = [];
           tokenData.forEach( (tokensArr) => {
             if (tokensArr.every(v=>v instanceof Array)) expandedTokenData.push(...tokensArr);
             else expandedTokenData.push(tokensArr);
           });
-          // let range = tokenData.map((tokensArr) =>
           let range = expandedTokenData.map((tokensArr) =>
             tokensArr.map((tokenId) => tokenId - startIndex)
           );
-
           let retval = [
             // Before first
-            tokens.filter((_, index) => index < range[0][0]).reverse(),
-            // tokens.filter((_, index) => index < range[0][0])
+            tokens.filter((_, index) => index < range[0][0])//.reverse(),
           ];
 
           for (let index = 0; index < range.length; index++) {

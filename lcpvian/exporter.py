@@ -11,28 +11,22 @@ from functools import cmp_to_key
 from io import TextIOWrapper
 from intervaltree import IntervalTree
 from lxml.builder import E
-from redis import Redis as RedisConnection
-from rq import Callback, Queue
-from rq.job import get_current_job, Job
-from types import TracebackType
+from redis.asyncio import Redis as RedisConnection
 from typing import Any, cast
-from uuid import uuid4
 
 from xml.sax.saxutils import escape, quoteattr
 
-from .callbacks import _general_failure
-from .jobfuncs import _export_db
 from .query_classes import Request, QueryInfo
 from .typed import CorpusConfig
 from .utils import (
     _get_iso639_3,
     _get_mapping,
     _is_anchored,
-    _publish_msg,
     is_prepared_annotation,
     range_from_str,
     sanitize_filename,
 )
+from .tasker import enqueue
 
 EXPORT_TTL = 5000
 RESULTS_DIR = os.getenv("RESULTS", "results")
@@ -186,8 +180,9 @@ class Exporter:
         self._results_info: list[dict[str, Any]] = []
         self._info: dict[str, Any] = {}
 
-    @staticmethod
+    @classmethod
     def get_dl_path_from_hash(
+        cls,
         hash: str,
         offset: int = 0,
         requested: int = 0,
@@ -195,67 +190,24 @@ class Exporter:
         filename: bool = False,
     ) -> str:
         hash_folder = os.path.join(RESULTS_DIR, hash)
-        xml_folder = os.path.join(hash_folder, "xml")
+        format_folder = os.path.join(hash_folder, cls.xp_format)
         if full:
-            full_folder = os.path.join(xml_folder, "full")
+            full_folder = os.path.join(format_folder, "full")
             if not os.path.exists(full_folder):
                 os.makedirs(full_folder)
             return full_folder
-        offset_folder = os.path.join(xml_folder, str(offset))
+        offset_folder = os.path.join(format_folder, str(offset))
         requested_folder = os.path.join(offset_folder, str(requested))
         if not os.path.exists(requested_folder):
             os.makedirs(requested_folder)
         if filename:
-            requested_folder = os.path.join(requested_folder, "results.xml")
+            requested_folder = os.path.join(
+                requested_folder, f"results.{cls.xp_format}"
+            )
         return requested_folder
 
-    @staticmethod
-    def try_finish_immediately(
-        job: Job,
-        connection: RedisConnection,
-        result: Any,
-    ) -> None:
-        """
-        Callback to initiate_db.
-        Immediately mark as finished if no need to run export.
-        """
-        should_run: bool = cast(dict, job.kwargs).get("should_run", True)
-        if should_run:
-            return
-        qhash, _, _, offset, requested = job.args
-        full: bool = cast(dict, job.kwargs).get("full", False)
-        xp_format: str = cast(str, job.args[1])
-        Exporter.finish_export_db(
-            connection, qhash, offset, requested, requested, full, xp_format
-        )
-
-    @staticmethod
-    def error_export(
-        job: Job,
-        connection: RedisConnection,
-        typ: type,
-        value: BaseException,
-        trace: TracebackType,
-    ) -> None:
-        """
-        Callback calling _general_failure
-        """
-        qhash, xp_format, _, offset, requested = job.args
-        msg = str(value)
-        q = Queue("internal", connection=connection)
-        q.enqueue(
-            _export_db,  # finish export
-            on_failure=Callback(_general_failure),
-            args=(qhash, xp_format, "update", offset, requested),
-            kwargs={
-                "failure": True,
-                "message": msg,
-            },
-        )
-        _general_failure(job, connection, typ, value, trace)
-
     @classmethod
-    def finish_export_db(
+    async def finish_export_db(
         cls,
         connection: RedisConnection,
         qhash: str,
@@ -266,42 +218,32 @@ class Exporter:
         xp_format: str = "xml",
     ):
         """
-        Mark an export in the DB as finished
+        Mark an export in the DB as finished and publish a msg
         """
-        q = Queue("internal", connection=connection)
-        q.enqueue(
-            _export_db,  # finish export
-            on_failure=Callback(cls.error_export),
-            args=(qhash, xp_format, "finish", offset, requested),
-            kwargs={
-                "delivered": delivered,
-                "path": cls.get_dl_path_from_hash(
-                    qhash, offset, requested, full, filename=True
-                ),
-            },
-        )
-        payload: dict[str, Any] = {
-            "action": "export_complete",
-            "hash": qhash,
-        }
-        _publish_msg(
-            connection,
-            payload,
-            msg_id=str(uuid4()),
+        path = cls.get_dl_path_from_hash(qhash, offset, requested, full, filename=True)
+        await enqueue(
+            "exporter.export_db",
+            qhash,
+            xp_format,
+            "finish",
+            offset,
+            requested,
+            delivered=delivered,
+            path=path,
+            queue="internal",
         )
 
-    @classmethod
-    def initiate_db(
-        cls,
+    async def initiate_db(
+        self,
         app: web.Application,
-        shash: str,
-        config: dict,
-        request: Request,
-        ext: str = ".xml",
+        ext: str = "xml",
     ) -> bool:
         """
         Mark an export in the DB as initiated and return whether a query should be run
         """
+        shash = self._qi.hash
+        config = self._qi.config
+        request = self._request
         should_run: bool = True
         to_export: dict = cast(dict, request.to_export)
         xp_format: str = to_export.get("format", "xml") or "xml"
@@ -311,111 +253,89 @@ class Exporter:
         filename: str = cast(str, to_export.get("filename", ""))
         cshortname = config.get("shortname")
         if not filename:
-            filename = f"{cshortname} {datetime.datetime.now().strftime('%Y-%m-%d %I:%M%p')}{ext}"
+            filename = f"{cshortname} {datetime.datetime.now().strftime('%Y-%m-%d %I:%M%p')}.{ext}"
+        # Ensure that the filename ends with the proper extension, regardless of what the user specified
+        if not filename.endswith("." + ext):
+            filename = os.path.splitext(filename)[0] + "." + ext
         filename = sanitize_filename(filename)
         corpus_folder = sanitize_filename(cshortname or config.get("project_id", ""))
-        userpath: str = os.path.join(corpus_folder, filename)
+        relpath: str = os.path.join(corpus_folder, filename)
         suffix: int = 0
-        while os.path.exists(os.path.join(RESULTS_USERS, request.user, userpath)):
+        while os.path.exists(os.path.join(RESULTS_USERS, request.user, relpath)):
             suffix += 1
-            userpath = os.path.join(
-                corpus_folder, f"{os.path.splitext(filename)[0]} ({suffix}){ext}"
+            relpath = os.path.join(
+                corpus_folder, f"{os.path.splitext(filename)[0]} ({suffix}).{ext}"
             )
+        userpath = os.path.join(RESULTS_USERS, request.user, relpath)
         filepath = app["exporters"][xp_format].get_dl_path_from_hash(
             shash, request.offset, request.requested, request.full, filename=True
         )
         should_run = not os.path.exists(filepath)
-        app["internal"].enqueue(
-            _export_db,  # init_export
-            on_success=Callback(cls.try_finish_immediately),
-            on_failure=Callback(cls.error_export),
-            result_ttl=EXPORT_TTL,
-            job_timeout=EXPORT_TTL,
-            args=(shash, xp_format, "create", request.offset, request.requested),
-            kwargs={
-                "user_id": request.user,
-                "userpath": userpath,
-                "corpus_id": request.corpus,
-                "should_run": should_run,
-                "full": request.full,
-            },
+        create_export_job = await enqueue(
+            "exporter.export_db",
+            shash,
+            xp_format,
+            "create",
+            request.offset,
+            request.requested,
+            user_id=request.user,
+            relpath=relpath,
+            corpus_id=request.corpus,
+            should_run=should_run,
+            full=request.full,
+            queue="internal",
         )
         if should_run:
             shutil.rmtree(epath)
         else:
+            # File already exists on disk: export has completed before, we're good
             if not os.path.exists(userpath) and not os.path.islink(userpath):
+                # Only try creating a symlink if it doesn't already exist
                 try:
                     os.symlink(os.path.abspath(filepath), userpath)
                 except Exception as e:
-                    print(f"Problem with creating symlink {filepath}->{userpath}", e)
+                    raise RuntimeError(
+                        f"Problem with creating symlink {filepath}->{userpath}", e
+                    )
+            # Notify that the export is ready (but only after creation has registered)
+            if create_export_job:
+                await create_export_job.result()
+            await self.finish_export_db(
+                app["redis"],
+                shash,
+                request.offset,
+                request.requested,
+                request.requested,
+                request.full,
+                xp_format,
+            )
         return should_run
 
     @classmethod
-    async def export(cls, request_id: str, qhash: str, payload: dict) -> None:
-        """
-        Entrypoint to export a payload; run finalize if all the payloads have been processed
-        """
-        job: Job = cast(Job, get_current_job())
-        request: Request = Request(job.connection, {"id": request_id})
-        qi: QueryInfo = QueryInfo(qhash, job.connection)
-        offset = request.offset
-        requested = request.requested
-        full = request.full
-        try:
-            upd_exp_args = (qhash, cls.xp_format, "update", offset, requested)
-            await _export_db(
-                *upd_exp_args,
-                export=True,
-                message=f"{payload.get('percentage_done', 'NA')}%",
-            )
-            exporter = cls(request, qi)
-            wpath = exporter.get_working_path()
-            await exporter.process_lines(payload)
-            if not request.is_done(qi):
-                return
-            await _export_db(
-                *upd_exp_args,
-                export=True,
-                message=f"100% - finalizing...",
-            )  # each payload needs corresponding *_query/*_segments subfolders
-            qb_hashes = [bh for bh, _ in qi.query_batches.values()]
-            for h, nlines in request.sent_hashes.items():
-                if h not in qb_hashes or cast(int, nlines) <= 0:
-                    continue
-                hpath = os.path.join(wpath, h)
-                if not os.path.exists(f"{hpath}_query"):
-                    return
-                seg_exists = os.path.exists(f"{hpath}_segments")
-                if qi.kwic_keys and not seg_exists:
-                    return
-            delivered: int = cast(int, request.lines_sent_so_far)
-            await exporter.finalize()
-            shutil.rmtree(exporter.get_working_path())
-            for h in request.sent_hashes:
-                hpath = os.path.join(wpath, h)
-                if os.path.exists(f"{hpath}_query"):
-                    shutil.rmtree(f"{hpath}_query")
-                if os.path.exists(f"{hpath}_segments"):
-                    shutil.rmtree(f"{hpath}_segments")
-            print(
-                f"Exporting complete for request {request.id} (hash: {request.hash}) ; DELETED REQUEST"
-            )
-            qi.delete_request(request)
-            cls.finish_export_db(
-                qi._connection, qi.hash, offset, requested, delivered, full
-            )
-        except Exception as e:
-            shutil.rmtree(cls.get_dl_path_from_hash(qhash, offset, requested, full))
-            await _export_db(
-                qhash,
-                cls.xp_format,
-                "update",
-                offset,
-                requested,
-                failure=True,
-                message=str(e),
-            )
-            raise e
+    async def error(
+        cls, error: str, qhash: str, offset: int = 0, requested: int = 200
+    ) -> None:
+        await enqueue(
+            "exporter.export_db",
+            qhash,
+            cls.xp_format,
+            "update",
+            offset,
+            requested,
+            failure=True,
+            message=error,
+            queue="internal",
+        )
+
+    async def export_payload(self, payload: dict) -> None:
+        await enqueue(
+            "exporter.export",
+            self.xp_format,
+            self._request.id,
+            self._qi.hash,
+            payload,
+            queue="background",
+        )
 
     def get_working_path(self, subdir: str = "") -> str:
         """
@@ -423,7 +343,7 @@ class Exporter:
         If subdir is defined, it will append it at the end of the path
         Will create the directory if necessary
         """
-        epath = Exporter.get_dl_path_from_hash(
+        epath = self.get_dl_path_from_hash(
             self._request.hash,
             self._request.offset,
             self._request.requested,
@@ -569,7 +489,7 @@ class Exporter:
                         continue
                     props = {
                         "from": str(ann_pos),
-                        "to": str(ann_pos + n_anns),
+                        "to": str(ann_pos + n_anns - 1),
                         **{k: str(v) for k, v in ann_props.items()},
                     }
                     ann_node = getattr(E, ann_layer)(**props)
@@ -678,7 +598,7 @@ class Exporter:
             f"[Export {self._request.id}] Done processing segments for {batch_hash} (QI {self._request.hash})"
         )
 
-    async def finalize(self) -> None:
+    async def finalize(self, ctx: dict = {}) -> None:
         """
         Go through the files generated by each payload and concatenate them
         For kwics, the lines need to be ordered by char_range + depth of embedding

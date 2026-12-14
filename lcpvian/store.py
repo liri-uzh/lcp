@@ -1,11 +1,10 @@
+from aiohttp import web
+from arq.jobs import Job
+from typing import cast
 from uuid import uuid4
 
-from typing import cast
-
-from aiohttp import web
-from rq.job import Job
-
 from .typed import JSONObject
+from .tasker import enqueue
 
 
 async def fetch_queries(request: web.Request) -> web.Response:
@@ -24,8 +23,13 @@ async def fetch_queries(request: web.Request) -> web.Response:
     query_type = request_data.get("query_type", "")
     if not user or not room:
         return web.json_response({})
-    job: Job = request.app["query_service"].fetch_queries(user, room, query_type)
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    job: Job | None = await enqueue(
+        "store.fetch_queries", user, room, query_type, queue="internal"
+    )
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)
 
 
@@ -54,8 +58,12 @@ async def store_query(request: web.Request) -> web.Response:
     )
     idx = uuid4()
     args = (to_store, idx, user, room)
-    job: Job = request.app["query_service"].store_query(*args)
-    info: dict[str, str] = {"status": "started", "job": job.id, "query_id": str(idx)}
+    job: Job | None = await enqueue("store.store_query", *args, queue="internal")
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+        "query_id": str(idx),
+    }
     return web.json_response(info)
 
 
@@ -73,6 +81,11 @@ async def delete_query(request: web.Request) -> web.Response:
     if not user_data.get("user", {}).get("id") == user_id:
         raise PermissionError("Could not verify the identity of the user")
 
-    job: Job = request.app["query_service"].delete_query(user_id, room_id, query_id)
-    info: dict[str, str] = {"status": "started", "job": job.id}
+    job: Job | None = await enqueue(
+        "store.delete_query", user_id, room_id, query_id, queue="internal"
+    )
+    info: dict[str, str] = {
+        "status": "started",
+        "job": "" if job is None else job.job_id,
+    }
     return web.json_response(info)

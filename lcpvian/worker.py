@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 """
-custom rq worker for lcpvian: initialise db connection pools
+custom Arq worker for lcpvian: initialise db connection pools
 and store them on the custom job class.
 
 This allows us to submit queries to the db pool without
@@ -20,34 +20,30 @@ resources on the deployment server.
 
 from __future__ import annotations
 
+from .utils import configure_logging, load_env
+
+load_env()
+
 import asyncio
 import logging
 import os
 import urllib.parse
-
-from typing import Any
-
 import uvloop
 
+from arq import Worker
 from redis import Redis
-from rq.connections import Connection
-from rq.job import Job
-from rq.worker import Worker
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
-
 from sshtunnel import SSHTunnelForwarder
 
-from .utils import load_env
-
-load_env()
-
+from .redis import get_redis_conf
+from .tasks import _registered_tasks
 
 SENTRY_DSN = os.getenv("SENTRY_DSN", None)
 
 if SENTRY_DSN:
     import sentry_sdk
-    from sentry_sdk.integrations.rq import RqIntegration
+
     from sentry_sdk.integrations.logging import LoggingIntegration
 
     sentry_logging = LoggingIntegration(
@@ -57,7 +53,7 @@ if SENTRY_DSN:
 
     sentry_sdk.init(
         dsn=SENTRY_DSN,
-        integrations=[RqIntegration(), sentry_logging],
+        integrations=[sentry_logging],
         traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", 1.0)),
         environment=os.getenv("SENTRY_ENVIRONMENT", "lcp"),
     )
@@ -83,16 +79,11 @@ QUERY_TIMEOUT = int(os.getenv("QUERY_TIMEOUT", 1000))
 QUERY_MAX_NUM_CONNS = int(os.getenv("QUERY_MAX_NUM_CONNECTIONS", 8))
 UPLOAD_MAX_NUM_CONNS = int(os.getenv("UPLOAD_MAX_NUM_CONNECTIONS", 8))
 UPLOAD_MAX_NUM_CONNS = max(UPLOAD_MAX_NUM_CONNS, MAX_CONCURRENT) if UPLOAD_POOL else 0
-UPLOAD_TIMEOUT = int(os.getenv("UPLOAD_TIMEOUT", 43200))
+UPLOAD_TIMEOUT = int(os.getenv("UPLOAD_TIMEOUT", 86400))
 
 PORT = int(os.getenv("SQL_PORT", 25432))
 
-REDIS_DB_INDEX = int(os.getenv("REDIS_DB_INDEX", 0))
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
-redis_url: str = f"{REDIS_URL}/{REDIS_DB_INDEX}" if REDIS_DB_INDEX > -1 else REDIS_URL
-
-redis_conn = Redis.from_url(redis_url, health_check_interval=10)
-
+sync_redis: None | Redis = None
 
 tunnel: SSHTunnelForwarder
 if os.getenv("SSH_HOST"):
@@ -120,10 +111,15 @@ web_connstr = f"postgresql+asyncpg://{WEB_USER}:{WEB_PASSWORD}@{HOST}:{PORT}/{DB
 query_kwargs = dict(
     pool_size=QUERY_MAX_NUM_CONNS,
     connect_args={
-        "timeout": QUERY_TIMEOUT,
         "statement_cache_size": 0,
         "prepared_statement_cache_size": 0,
-        "server_settings": {"jit": "off"},
+        "server_settings": {
+            # times 900 to make it shorter than a typical arq job's timeout
+            "statement_timeout": str(QUERY_TIMEOUT * 900),
+            "jit": "off",
+            # kill idle-in-txn after 60s (typically happens for timed out query)
+            "idle_in_transaction_session_timeout": "60000",
+        },
     },
     echo_pool=True,
     pool_recycle=3600,
@@ -133,10 +129,15 @@ query_kwargs = dict(
 upload_kwargs = dict(
     pool_size=UPLOAD_MAX_NUM_CONNS,
     connect_args={
-        "timeout": UPLOAD_TIMEOUT,
         "statement_cache_size": 0,
         "prepared_statement_cache_size": 0,
-        "server_settings": {"jit": "off"},
+        "server_settings": {
+            # times 900 to make it shorter than a typical arq job's timeout
+            "statement_timeout": str(UPLOAD_TIMEOUT * 900),
+            "jit": "off",
+            # kill idle-in-txn after 60s (typically happens for timed out query)
+            "idle_in_transaction_session_timeout": "60000",
+        },
     },
     echo_pool=True,
     pool_recycle=3600,
@@ -148,42 +149,55 @@ if not UPLOAD_POOL:
     upload_kwargs["pool_class"] = NullPool  # type: ignore
 
 
-class SQLJob(Job):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args)
-        self._pool = create_async_engine(query_connstr, **query_kwargs)
-        self._upool = create_async_engine(upload_connstr, **upload_kwargs)
-        self._wpool = create_async_engine(web_connstr, **upload_kwargs)
+async def on_startup(ctx: dict) -> None:
+    from .exporter import Exporter as ExporterXml
+    from .exporter_csv import Exporter as ExporterCSV
+    from .exporter_swissdox import Exporter as ExporterSwissdox
+    from .query_classes import Request, QueryInfo
+
+    # Pass some objects in ctx so as not to import them in the tasks' scripts
+    ctx["_exporters"] = {
+        "xml": ExporterXml,
+        "swissdox": ExporterSwissdox,
+        "csv": ExporterCSV,
+    }
+    ctx["_request"] = Request
+    ctx["_queryInfo"] = QueryInfo
+
+    ctx["_pool"] = create_async_engine(query_connstr, **query_kwargs)
+    ctx["_upool"] = create_async_engine(upload_connstr, **upload_kwargs)
+    ctx["_wpool"] = create_async_engine(web_connstr, **upload_kwargs)
 
 
-class MyWorker(Worker):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        kwargs["job_class"] = SQLJob
-        print("starting a worker", args, kwargs)
-        if "query" in args or "background" in args:
-            kwargs["concurrency"] = (
-                4  # full queries need to be able to run batches in parallel
-            )
-        super().__init__(*args, **kwargs)
+async def on_shutdown(ctx: dict) -> None:
+    ctx["_pool"].dispose()
+    ctx["_upool"].dispose()
+    ctx["_wpool"].dispose()
 
 
-async def work(queue: str = "internal", all_in_one: bool = False) -> None:
+async def work(queue: str = "internal"):
+    configure_logging()
     valid_queues = ("internal", "query", "background")
     assert queue in valid_queues, TypeError(
         f"Tried to run a worker with an invalid queue name ({queue}). The queue should be one of: {', '.join(q for q in valid_queues)}"
     )
-    with Connection(redis_conn):
-        w = MyWorker([q for q in valid_queues] if all_in_one else [queue])
-        w.work()
+    _, _, redis_conn = get_redis_conf()
+    w = Worker(
+        functions=_registered_tasks,
+        queue_name=queue,
+        max_jobs=(QUERY_MAX_NUM_CONNS if queue == "query" else UPLOAD_MAX_NUM_CONNS),
+        redis_settings=redis_conn,
+        on_startup=on_startup,
+        on_shutdown=on_shutdown,
+    )
+    print(f"Now running {queue} worker")
+    await w.async_run()
 
 
 def start_worker(queue: str = "internal") -> None:
-    all_in_one: bool = bool(os.environ.get("IS_DOCKER", 0))
-    if all_in_one in ("0", "false", "FALSE", "False"):
-        all_in_one = False
     try:
         with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
-            runner.run(work(queue, all_in_one=all_in_one))
+            runner.run(work(queue))
     except KeyboardInterrupt:
         print("Worker stopped.")
 

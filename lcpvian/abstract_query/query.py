@@ -465,6 +465,10 @@ class QueryMaker:
         """
         The main entrypoint: produce query sqlc as a single string
         """
+        # Results generate the full query for simple stats
+        if self.r.is_simple_stats:
+            return ("", "", "")
+
         # Store it for later (we'll modify self.r.selects)
         selects_for_res = {self._get_label_as(x) for x in self.r.selects}
 

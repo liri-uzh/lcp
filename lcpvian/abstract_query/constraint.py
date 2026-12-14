@@ -1,6 +1,5 @@
 import re
 
-from psycopg import sql
 from typing import Any, cast
 from uuid import UUID
 
@@ -10,7 +9,6 @@ from .utils import (
     _get_underlang,
     _get_mapping,
     _get_table,
-    _is_prefix,
     arg_sort_key,
     QueryData,
     SQLCorpus,
@@ -50,13 +48,7 @@ FUNCS = {
 
 LR = "{}"
 
-
-def _valid_uuid(val: Any) -> bool:
-    try:
-        UUID(str(val))
-        return True
-    except ValueError:
-        return False
+IS_NUM = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 
 
 class Constraints:
@@ -151,7 +143,9 @@ class Constraints:
         label_layer = cast(LabelLayer, self.label_layer or dict())
         inner_labels: set[str] = self._inner_labels()
         outer_labels: set[str] = {l for l in label_layer if l not in inner_labels}
-        fromjoins = [x for x in joins if x.split(" ")[-1] not in outer_labels]
+        fromjoins = [
+            x for x in joins if x.split(" ")[-1].replace('"', "") not in outer_labels
+        ]
         froms = "\nCROSS JOIN ".join(fromjoins)
         conds = member.conditions()
         all_conds = [conds]
@@ -479,11 +473,22 @@ class Constraint:
         meta["labels inner conditions"][comp_str] = n
         mask_label = f"{label}_mask_{n}"
         mask_alias = sql_str("{}", self.sql_corpus.layer(mask_label, layer).alias)
-        formed_join_table = f"{inner_condition} {mask_alias}"
+        formed_join_table = f"LATERAL {inner_condition} {mask_alias}"
         self._add_join_on(formed_join_table, "")
         negated = op.lower().startswith(("not", "!"))
         op = "=" if negated else ">"
         return (op, mask_alias)
+
+    def _try_coerce_number(self, inp: str) -> str:
+        ret: str | int | float = inp
+        try:
+            ret = int(inp)
+        except:
+            try:
+                ret = float(inp)
+            except:
+                pass
+        return str(ret)
 
     def make(self) -> None:
         """
@@ -505,6 +510,19 @@ class Constraint:
         ]
         left_type = left_info.get("type", "")
         right_type = right_info.get("type", "")
+        left_is_enum = (
+            cast(dict, left_info.get("meta", {})).get("config_type") == "categorical"
+        )
+        right_is_enum = (
+            cast(dict, right_info.get("meta", {})).get("config_type") == "categorical"
+        )
+
+        if ">" in self.op or "<" in self.op:
+            # Try to coerce if applicable
+            left = self._try_coerce_number(self.left.get("string") or left)
+            right = self._try_coerce_number(self.right.get("string") or right)
+            left_type = "number" if IS_NUM.match(left) else left_type
+            right_type = "number" if IS_NUM.match(right) else right_type
 
         if self.op.lower().endswith("contain"):
             assert left_type in ("labels", "array", ""), SyntaxError(
@@ -577,8 +595,9 @@ class Constraint:
             ref_info = left_info if labels_left else right_info
             ref_layer = ref_info.get("layer", self.layer)
             ref_ref = cast(SQLRef, ref_info.get("sql"))
-            ref_attr = cast(dict, ref_info.get("meta", {})).get(
-                "str", ref.split(".")[1].strip('"')
+            ref_meta = cast(dict, ref_info.get("meta", {}))
+            ref_attr = ref_meta.get(
+                "attribute", ref_meta.get("str", ref).split(".")[-1].strip('"')
             )
             ref_mapping = (
                 cast(dict, ref_info.get("mapping", {}))
@@ -614,31 +633,18 @@ class Constraint:
                 case_insensitive = "caseInsensitive" in meta
                 if case_insensitive:
                     op += "*"
-                left = f"({left})::text" if left_type == "string" else left
-                right = f"({right})::text" if right_type == "string" else right
+                # cast categorical attributes to text (can't do regex on postgres enums)
+                if left_is_enum:
+                    left = f"({left})::text"
+                if right_is_enum:
+                    right = f"({right})::text"
                 formed_condition = f"{left} {op} {right}"
-                # if right_type == "regex" and _is_prefix(right[1:-1], self.op, "regex"):
-                #     # Increase performance with prefixes if applicable
-                #     right_no_prefix = right.lstrip("'^")
-                #     rgx_suffix = re.search(r"[*.$]", right_no_prefix)
-                #     idx_suffix = (
-                #         rgx_suffix.span()[0] if rgx_suffix else len(right_no_prefix) - 1
-                #     )
-                #     like_pattern = right_no_prefix[:idx_suffix]
-                #     like_operator = "ILIKE" if case_insensitive else "LIKE"
-                #     like_condition = f"{left} {'NOT ' if op.startswith('!') else ''}{like_operator} '{like_pattern}%'"
-                #     formed_condition = f"{like_condition} AND {formed_condition}"
-            elif "label" in (left_type, right_type):
-                pass
-
-        elif "string" in (left_type, right_type):
-            if "label" in (left_type, right_type):
-                pass
-            elif left_type == right_type:
-                formed_condition = f"({left})::text {self.op} ({right})::text"
             else:
+                non_reg = (
+                    (left_type, left) if right_type == "regex" else (right_type, right)
+                )
                 raise TypeError(
-                    f"Could not resolve comparison {left} {self.op} {right}"
+                    f"Tried to apply a regular expression test on a {non_reg[0]} attribute ('{non_reg[1]}')"
                 )
 
         elif "number" in (left_type, right_type):
@@ -647,7 +653,28 @@ class Constraint:
             )
             left_str = re.sub(r"->([^>]+)$", "->>\\1", left)
             right_str = re.sub(r"->([^>]+)$", "->>\\1", right)
-            formed_condition = f"({left_str})::numeric {self.op} ({right_str})::numeric"
+            # Do not cast if plain number
+            if not IS_NUM.match(left):
+                # cast enums to text first
+                if left_is_enum:
+                    left_str = f"({left_str})::text"
+                left_str = f"({left_str})::numeric"
+            if not IS_NUM.match(right):
+                if right_is_enum:
+                    left_str = f"({left_str})::text"
+                right_str = f"({right_str})::numeric"
+            formed_condition = f"{left_str} {self.op} {right_str}"
+
+        elif "string" in (left_type, right_type):
+            if "label" in (left_type, right_type):
+                pass
+            elif left_type == right_type:
+                formed_condition = f"{left} {self.op} {right}"
+            else:
+                # try to coerce
+                coerced_left = left if left_type == "string" else f"({left})::text"
+                coerced_right = right if right_type == "string" else f"({right})::text"
+                formed_condition = f"{coerced_left} {self.op} {coerced_right}"
 
         self._joins.pop("", None)
         self._conditions.add(formed_condition)
@@ -698,6 +725,8 @@ class Constraint:
             glob_attr = self.config.get("globalAttributes", {}).get(
                 attr_info.get("ref", ""), {}
             )
+            ref_meta: dict = cast(dict, ref_info.setdefault("meta", {}))
+            ref_meta["config_type"] = attr_info.get("type") or ""
             if sub_ref:
                 keys = (glob_attr or attr_info).get("keys", {})
                 ref_type = keys.get(sub_ref, {}).get("type", "string")
@@ -717,7 +746,12 @@ class Constraint:
                     else attr_info.get("type", "string")
                 )
                 if ref_info["type"] == "labels":
-                    ref_info["meta"] = {"nbit": attr_info.get("nlabels", 1)}
+                    ref_info["meta"] = {
+                        "nbit": attr_info.get("nlabels", 1),
+                        "attribute": attr,
+                    }
+                    mapping_layer = self.config["mapping"]["layer"].get(layer, {})
+                    ref_info["mapping"] = mapping_layer
                 sql_ref = self.sql_corpus.attribute(prefix, layer, ref)
         else:
             sql_ref = self.sql_corpus.layer(ref, layer, pointer=True)
@@ -748,6 +782,7 @@ class Constraint:
             ref = sql_ref.ref
 
         ref_info["entities"] = entities + ref_info.get("entities", [])
+
         return (ref, ref_info)
 
     def parse_math(

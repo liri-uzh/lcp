@@ -369,6 +369,12 @@
                  </div>
                 <div class="mt-2">
                   <div class="row">
+                    <button type="button" v-if="queryStatus == 'satisfied' && !loading && userData.user.anon != true && currentQuery == querySatisfied"
+                      @click="submitFullSearch" class="btn btn-primary me-2 mb-2">
+                      <FontAwesomeIcon :icon="['fas', 'magnifying-glass-chart']" />
+                      {{ $t('common-search-whole') }}
+                    </button>
+
                     <div class="col-12" v-if="Object.keys(WSDataResults.result).length">
                       <div
                         v-if="queryStatus && userData.user.anon != true && !noResults"
@@ -771,6 +777,7 @@ export default {
       nameExport: "",
       currentTab: "text",
       exportTab: "xml",
+      exportInclude: {}, // supra-segment annotations to include in exported KWICs (applies to CSV only)
       simultaneousMode: false,
       percentageDone: 0,
       percentageTotalDone: 0,
@@ -854,6 +861,7 @@ export default {
               value: corpus[0].meta.id,
               corpus: corpus[0],
             };
+            this.exportInclude = {};
             this.noCorpus = null;
             this.checkAuthUser()
             this.defaultQueryDQD = this.getSampleQuery();
@@ -886,8 +894,10 @@ export default {
       handler() {
         let _messages = this.messages;
         if (_messages.length > 0) {
-          _messages.forEach((message) => this.onSocketMessage(message));
-          useWsStore().clear();
+          _messages.forEach((message) => {
+            const shouldClear = this.onSocketMessage(message);
+            if (shouldClear !== false) useWsStore().remove(message);
+          });
         }
       },
       immediate: true,
@@ -1038,6 +1048,8 @@ export default {
             nameExport: this.nameExport,
             nExport: this.nExport,
             isSwissdox: this.isSwissdox,
+            query: this.query,
+            corpus: this.selectedCorpora?.corpus,
           };
           this.modalSizeClass = 'modal-xl';
           this.showModalFooter = true;
@@ -1125,17 +1137,20 @@ export default {
           case 'nExport':
             this.nExport = val;
             break;
+          case 'include':
+            this.exportInclude = val;
+            break;
         }
       }
     },
 
-    handleModalSave(exportTab) {
+    handleModalSave() {
       this.getReusableModalInstance().hide();
       switch(this.currentModal) {
         case 'saveQuery':
           return this.saveQuery();
         case 'export':
-          return this.exportResults(exportTab, true, true);
+          return this.exportResults(this.exportTab, true, true);
       }
     },
 
@@ -1222,6 +1237,8 @@ export default {
     },
     updateLoading(status) {
       this.queryStatus = status;
+      if (status == "satisfied")
+        this.querySatisfied = this.currentQuery;
       this.WSDataResults.status = status;
 
       if (this.WSDataResults.isFinished()) {
@@ -1390,12 +1407,12 @@ export default {
           for (let id of ids)
             this.imageAnnotations[id] = 1;
 
-        }
+          if (is_doc)
+            useWsStore().addMessageForPlayer(data);
 
-        if (is_doc) {
-          useWsStore().addMessageForPlayer(data);
           return;
         }
+
 
         if (data["action"] === "update_config") {
           // todo: when a new corpus is added, all connected websockets
@@ -1455,7 +1472,8 @@ export default {
             offset: data.offset || 0,
             requested: data.total_results_requested || 200
           };
-          useCorpusStore().fetchExport(info);
+          useCorpusStore().fetchExport(info, data.filename);
+          return;
         } else if (data["action"] === "document_ids") {
           useWsStore().addMessageForPlayer(data);
           this.documentIds = data["document_ids"]
@@ -1477,6 +1495,7 @@ export default {
           this.loading = false;
           if (this.requestId == data.request)
             this.requestId = null;
+          return;
         } else if (data["action"] === "query_result") {
           useWsStore().addMessageForPlayer(data)
           this.updateLoading(data.status);
@@ -1510,15 +1529,23 @@ export default {
           this.percentageWordsDone = this.WSDataResults.percentage_words_done || 0;
           if (!this.WSDataResults.result)
             return this.WSDataResults.result = data.result;
+          const MAX_KWICS = 9999;
           const kwic_keys = ((data.result[0]||{}).result_sets||[]).map((rs,n)=>rs.type=="plain"?n+1:-1).filter(n=>n>0);
           for (let rkey in data.result) {
             if (!kwic_keys.includes(parseInt(rkey))) {
               this.WSDataResults.result[rkey] = data.result[rkey];
               continue;
             }
+            const existingKwics = this.WSDataResults.result[rkey] || [];
+            const nKwicsToAdd = MAX_KWICS - existingKwics.length;
+            if (nKwicsToAdd < data.result[rkey].length)
+              useNotificationStore().add({
+                type: "warning",
+                text: `Max number of KWIC lines reached (${MAX_KWICS})`
+              });
             this.WSDataResults.result[rkey] = [
-              ...(this.WSDataResults.result[rkey]||[]),
-              ...data.result[rkey]
+              ...existingKwics,
+              ...data.result[rkey].slice(0, nKwicsToAdd)
             ];
           }
           return;
@@ -1540,12 +1567,14 @@ export default {
             type: "error",
             text: data.value,
           });
+          return;
         } else if (data["action"] === "query_error") {
           this.loading = false;
           useNotificationStore().add({
             type: "error",
             text: data.info,
           });
+          return;
         }
       } else if (Object.prototype.hasOwnProperty.call(data, "status")) {
         if (data["status"] == "failed") {
@@ -1554,6 +1583,7 @@ export default {
             type: "error",
             text: data.value,
           });
+          return;
         }
         if (data["status"] == "error") {
           this.loading = false;
@@ -1561,6 +1591,7 @@ export default {
             type: "error",
             text: data.info,
           });
+          return;
         }
       }
 
@@ -1574,6 +1605,7 @@ export default {
           );
           this.enough(data["simultaneous"]);
           data["status"] = "satisfied";
+          this.querySatisfied = this.currentQuery;
         }
         data["first_result"] = this.allResults[0];
         data["n_results"] = this.allResults.length;
@@ -1581,6 +1613,8 @@ export default {
         data["percentage_done"] += this.percentageDone;
         this.WSDataResults = WSDataResults.fromWebSocketMessage(data);
       }
+
+      return false;
     },
     resizeGraph(container) {
       let svg = container.querySelector("svg");
@@ -1595,12 +1629,15 @@ export default {
       to_export.format = {
         'plain': 'dump',
         'swissdox': 'swissdox',
-        'xml': 'xml'
+        'xml': 'xml',
+        'csv': 'csv'
       }[format];
       to_export.preview = preview;
       to_export.download = download;
       this.setExportFilename();
       to_export.filename = this.nameExport + "." + format;
+      if (Object.keys(this.exportInclude).length)
+        to_export.include = this.exportInclude;
       let full = !preview;
       let resume = full; // If not a full query, no need to resume the query: we already have the necessary results
       if (format == 'swissdox') {
@@ -1612,7 +1649,12 @@ export default {
     submitFullSearch() {
       if (this.currentQuery != this.querySatisfied)
         return;
-      this.submit(null, true, false, true);
+      this.submit(
+        /*event=*/null,
+        /*resumeQuery=*/true,
+        /*cleanResults=*/false,
+        /*fullSearch=*/true
+      );
     },
     async submit(
       event,

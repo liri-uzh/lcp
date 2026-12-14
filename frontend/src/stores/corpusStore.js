@@ -54,8 +54,8 @@ export const useCorpusStore = defineStore("corpusData", {
       });
     },
     async fetchQueries(data) {
-      const userStore = useUserStore()
-      await userStore.checkLoaded()
+      const userStore = useUserStore();
+      await userStore.checkLoaded();
       return httpApi.post(`/fetch`, data).then((response) => {
         this.fetchedQueries = response.data;
         return response.data;
@@ -92,8 +92,8 @@ export const useCorpusStore = defineStore("corpusData", {
       });
     },
     async getCorpus(corpusId) {
-      const userStore = useUserStore()
-      await userStore.checkLoaded()
+      const userStore = useUserStore();
+      await userStore.checkLoaded();
       return httpApi.get(`/corpora/${corpusId}`);
     },
     requestInvite(corpusId) {
@@ -183,15 +183,19 @@ export const useCorpusStore = defineStore("corpusData", {
       document.body.appendChild(link);
       link.click();
     },
-    async fetchExport(info) {
+    async fetchExport(info, filename="") {
       const ampsInfo = Object.entries(info).map(([k,v])=>encodeURIComponent(k)+"="+encodeURIComponent(v)).join("&")
       let url = `${httpApi.getUri()}/download_export?${ampsInfo}`;
       if (info.format == "swissdox")
         url = config.appLinks.swissdoxviz;
+      const res = await httpApi.get(url, {responseType: 'blob'});
+      const href = window.URL.createObjectURL(res.data);
       const a = document.createElement("A");
       a.target = "_blank";
-      a.href = url;
-      a.download = "results";
+      a.href = href;
+      if (!filename)
+        filename = `results.${info.format == 'swissdox' ? 'db' : 'xml'}`;
+      a.setAttribute('download', filename);
       document.body.append(a);
       a.click();
       a.remove();
