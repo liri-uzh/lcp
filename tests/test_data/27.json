@@ -1,0 +1,114 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Segment",
+        "label": "s"
+      }
+    },
+    {
+      "sequence": {
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "seq",
+        "members": [
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t1"
+            }
+          },
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t2"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "constraint": {
+        "logicalExpression": {
+          "naryOperator": "OR",
+          "args": [
+            {
+              "logicalExpression": {
+                "naryOperator": "AND",
+                "args": [
+                  {
+                    "comparison": {
+                      "left": {
+                        "reference": "t1.form"
+                      },
+                      "comparator": "=",
+                      "right": {
+                        "string": "a"
+                      }
+                    }
+                  },
+                  {
+                    "comparison": {
+                      "left": {
+                        "reference": "t2.form"
+                      },
+                      "comparator": "=",
+                      "right": {
+                        "string": "cat"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "logicalExpression": {
+                "naryOperator": "AND",
+                "args": [
+                  {
+                    "comparison": {
+                      "left": {
+                        "reference": "t1.form"
+                      },
+                      "comparator": "=",
+                      "right": {
+                        "string": "the"
+                      }
+                    }
+                  },
+                  {
+                    "comparison": {
+                      "left": {
+                        "reference": "t2.form"
+                      },
+                      "comparator": "=",
+                      "right": {
+                        "string": "dog"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "res",
+      "resultsPlain": {
+        "context": [
+          "s"
+        ],
+        "entities": [
+          "seq"
+        ]
+      }
+    }
+  ]
+}

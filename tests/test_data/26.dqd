@@ -1,0 +1,19 @@
+# Main simple disjunction
+
+Segment s
+
+Token@s t1
+    form = "a"
+Token@s t2
+    form = "dog"
+
+OR
+    t1.xpos2 = "ART"
+    t1.xpos2 = "PRON"
+
+res => plain
+    context
+        s
+    entities
+        t1
+        t2

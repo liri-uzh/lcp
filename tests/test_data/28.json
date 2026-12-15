@@ -1,0 +1,103 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Segment",
+        "label": "s"
+      }
+    },
+    {
+      "constraint": {
+        "logicalExpression": {
+          "naryOperator": "OR",
+          "args": [
+            {
+              "unit": {
+                "layer": "Token",
+                "partOf": [
+                  {
+                    "partOfStream": "s"
+                  }
+                ],
+                "constraints": [
+                  {
+                    "comparison": {
+                      "left": {
+                        "reference": "form"
+                      },
+                      "comparator": "=",
+                      "right": {
+                        "string": "movie"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "sequence": {
+                "partOf": [
+                  {
+                    "partOfStream": "s"
+                  }
+                ],
+                "label": "seq",
+                "members": [
+                  {
+                    "unit": {
+                      "layer": "Token",
+                      "constraints": [
+                        {
+                          "comparison": {
+                            "left": {
+                              "reference": "form"
+                            },
+                            "comparator": "=",
+                            "right": {
+                              "string": "the"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "unit": {
+                      "layer": "Token",
+                      "constraints": [
+                        {
+                          "comparison": {
+                            "left": {
+                              "reference": "form"
+                            },
+                            "comparator": "=",
+                            "right": {
+                              "string": "dog"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "res",
+      "resultsPlain": {
+        "context": [
+          "s"
+        ],
+        "entities": [
+          "*"
+        ]
+      }
+    }
+  ]
+}

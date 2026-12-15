@@ -1,0 +1,21 @@
+# Main disjunction of conjuncts
+
+Segment s
+
+sequence@s seq
+    Token t1
+    Token t2
+
+OR
+    AND
+        t1.form = "a"
+        t2.form = "cat"
+    AND
+        t1.form = "the"
+        t2.form = "dog"
+
+res => plain
+    context
+        s
+    entities
+        seq
