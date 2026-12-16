@@ -645,7 +645,7 @@ class ResultsMaker:
                 for m in members:
                     if "unit" in m:
                         legal_refs.add(m["unit"].get("label", ""))
-                        if not m["unit"].get("constraint"):
+                        if not m["unit"].get("constraints"):
                             seq_is_plain_ngram += 1
                         else:
                             self.r.is_simple_stats = False

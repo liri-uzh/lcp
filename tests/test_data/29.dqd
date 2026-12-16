@@ -1,0 +1,14 @@
+# Look for all bigrams
+Document d
+
+Segment@d s
+
+sequence@s bigrams
+    Token t1
+    Token t2
+
+stats => analysis
+    attributes
+        d.classCode
+    functions
+        frequency
