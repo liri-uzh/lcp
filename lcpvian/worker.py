@@ -184,6 +184,7 @@ async def work(queue: str = "internal"):
     _, _, redis_conn = get_redis_conf()
     w = Worker(
         functions=_registered_tasks,
+        allow_abort_jobs=True,
         queue_name=queue,
         max_jobs=(QUERY_MAX_NUM_CONNS if queue == "query" else UPLOAD_MAX_NUM_CONNS),
         redis_settings=redis_conn,
