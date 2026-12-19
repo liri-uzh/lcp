@@ -1,5 +1,5 @@
 <template>
-  <div id="kwic-view">
+  <div id="stats-view">
     <table class="table" v-if="data">
       <thead>
         <tr>
@@ -134,6 +134,8 @@ export default {
   data() {
     let attributes = this.getImprovedAttibutes(this.attributes)
     let data = this.calculateAdditionalData(this.data)
+    const firstAggregateIdx = attributes.findIndex(a=>a.type == "aggregate");
+    const sortIdx = firstAggregateIdx || attributes.length - 1;
     return {
       popoverY: 0,
       popoverX: 0,
@@ -142,7 +144,7 @@ export default {
       modalVisible: false,
       modalIndex: null,
       currentPage: 1,
-      sortBy: [{ index: attributes.length - 1, direction: 1 }], // Track columns and directions for sorting
+      sortBy: [{ index: sortIdx, direction: -1 }], // Track columns and directions for sorting
       filters: attributes.map(() => ''),
       filterErrors: attributes.map(() => false),
       additionalColumData: [],
@@ -338,7 +340,9 @@ export default {
     data(newValue) {
       this.calcData = this.calculateAdditionalData(newValue)
     },
-    attributes(newValue) {
+    attributes(newValue, oldValue) {
+      if (JSON.stringify(newValue) == JSON.stringify(oldValue))
+        return;
       let attributes = this.getImprovedAttibutes(newValue)
       this.calcAttributes = attributes
       this.sortBy = [{ index: attributes.length - 1, direction: 1 }];

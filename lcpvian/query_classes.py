@@ -23,7 +23,7 @@ from .abstract_query.typed import QueryJSON
 from .convert import _aggregate_results
 from .jobfuncs import _db_query
 from .redis_proxies import RedisDict, RedisList
-from .typed import JSONObject, Batch
+from .typed import JSONObject, Batch, ResultsValue
 from .utils import (
     _get_query_batches,
     _publish_msg,
@@ -857,6 +857,7 @@ class QueryInfo:
         """
         self.delete_request(request)
         if self.requests:
+            logging.debug("other requests still pending, not cancelling the jobs")
             return
         jids = [jid for jid in self.enqueued_jobs]
         logging.debug(f"Stopping all jobs for request {request.id} (JIDs: {jids})")
@@ -867,7 +868,7 @@ class QueryInfo:
                 await job.abort()
                 self.enqueued_jobs.pop(jid, "")
             except:
-                self.enqueued_jobs.pop(jid, "")
+                pass
         self.enqueued_jobs = self.enqueued_jobs
         logging.debug(
             f"Stopped all jobs for request {request.id} (remaining JIDs: {[jid for jid in self.enqueued_jobs]})"
@@ -1044,7 +1045,24 @@ class QueryInfo:
     def total_results_so_far(self) -> int:
         return sum(nlines for _, nlines in self.query_batches.values())
 
-    # methods called from worker
+    def sort_analysis(
+        self, meta_json: dict, key: int, rows: ResultsValue
+    ) -> ResultsValue:
+        meta = cast(dict, meta_json["result_sets"][key - 1])
+        if meta.get("type") != "analysis":
+            return rows
+        attributes = meta.get("attributes", [])
+        idx_first_aggretate = next(
+            (n for n, a in enumerate(attributes) if a.get("type") == "aggregate"), -1
+        )
+        if idx_first_aggretate < 0:
+            return rows
+        return cast(
+            ResultsValue,
+            sorted(
+                rows, key=lambda r: cast(list, r)[idx_first_aggretate + 1], reverse=True
+            ),
+        )
 
     async def run_aggregate(
         self,
@@ -1095,7 +1113,9 @@ class QueryInfo:
             done_batches,
         )
         new_stats_results = {
-            k: v for k, v in to_send.items() if str(k) in self.stats_keys
+            k: self.sort_analysis(meta_json, k, v)
+            for k, v in to_send.items()
+            if str(k) in self.stats_keys
         }
         self.set_cache(stats_key, [new_stats_batches, new_stats_results])
         return
