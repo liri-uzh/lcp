@@ -1,0 +1,58 @@
+{
+    "query": [
+        {
+            "unit": {
+                "layer": "Segment",
+                "label": "s"
+            }
+        },
+        {
+            "unit": {
+                "layer": "Topic",
+                "partOf": [
+                    {
+                        "partOfStream": "s"
+                    }
+                ],
+                "label": "top",
+                "constraints": [
+                    {
+                        "comparison": {
+                            "left": {
+                                "reference": "keywords"
+                            },
+                            "comparator": "contain",
+                            "right": {
+                                "string": "film"
+                            }
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "unit": {
+                "layer": "Token",
+                "partOf": [
+                    {
+                        "partOfStream": "s"
+                    }
+                ],
+                "label": "t"
+            }
+        }
+    ],
+    "results": [
+        {
+            "label": "res",
+            "resultsPlain": {
+                "context": [
+                    "s"
+                ],
+                "entities": [
+                    "*"
+                ]
+            }
+        }
+    ]
+}

@@ -45,7 +45,7 @@ class SQLCorpus:
         batch: str,
         lang: str,
     ):
-        self.refs: dict[tuple[str, str, bool], SQLRef] = {}
+        self.refs: dict[tuple[str, str, str, bool], SQLRef] = {}
         self.conf = conf
         self.schema = schema
         self.batch = batch
@@ -55,13 +55,14 @@ class SQLCorpus:
 
     def add_ref(
         self,
-        key: tuple[str, str, bool],
+        key: tuple[str, str, str, bool],
         entity: str,
         ref: str,
+        pointer_ref: str,
         alias: str,
         joins: dict[RichStr, dict[str, int]],
     ) -> SQLRef:
-        self.refs[key] = SQLRef(entity, ref, alias, joins)
+        self.refs[key] = SQLRef(entity, ref, alias, pointer_ref, joins)
         return self.refs[key]
 
     def layer(self, entity: str, layer: str, pointer: bool = False) -> SQLRef:
@@ -69,24 +70,25 @@ class SQLCorpus:
         Reference to a layer.
         If pointer is True, ref and alias target the primary key instead of the table.
         """
-        key = (entity, "", pointer)
+        key = ("layer", entity, layer.lower(), pointer)
         if key not in self.refs:
             ref = unique_label(entity, layer, self.used_refs)
             layer_table = _get_table(layer, self.conf, self.batch, self.lang).lower()
             table = RichStr(sql_str("{}.{} {}", self.schema, layer_table, ref))
             table.meta["entity"] = entity
             joins: dict[RichStr, dict[str, int]] = {table: {}}
+            layer_map = self.conf["mapping"]["layer"].get(layer, {})
+            aligned = "alignment" in layer_map and not layer_map["alignment"].get(
+                "indirect"
+            )
+            id_prefix = "alignment" if aligned else layer.lower()
+            pointer_ref = sql_str("{}.{}", ref, f"{id_prefix}_id")
             if pointer:
-                layer_map = self.conf["mapping"]["layer"].get(layer, {})
-                aligned = "alignment" in layer_map and not layer_map["alignment"].get(
-                    "indirect"
-                )
-                id_prefix = "alignment" if aligned else layer.lower()
-                ref = sql_str("{}.{}", ref, f"{id_prefix}_id")
+                ref = pointer_ref
             else:
                 ref = sql_str("{}", ref)
             alias = unique_label(entity, layer, self.used_aliases)
-            self.add_ref(key, entity, ref, alias, joins)
+            self.add_ref(key, entity, ref, pointer_ref, alias, joins)
         return self.refs[key]
 
     def attribute(
@@ -96,12 +98,12 @@ class SQLCorpus:
         Reference to an entity's attribute.
         If the attribute uses a lookup table and pointer is True, ref and alias target the foreign key instead of the value.
         """
-        key = (entity, attribute, pointer)
+        key = ("attribute", entity, attribute, pointer)
         if key in self.refs:
             return self.refs[key]
         used_refs = self.used_refs
         joins: dict[RichStr, dict[str, int]] = {}
-        entity_key = (entity, "", False)
+        entity_key = ("layer", entity, "", False)
         entity_ref: SQLRef
         if entity_key in self.refs:
             entity_ref = self.refs[entity_key]
@@ -160,7 +162,7 @@ class SQLCorpus:
         elif attr_type in ("number", "labels", "image") and not is_glob:
             ref = sql_str(f"{entity_label}.{LR}", attribute)
         if ref:
-            return self.add_ref(key, entity, ref, alias, joins)
+            return self.add_ref(key, entity, ref, ref, alias, joins)
         ref = unique_label(f"{entity}_{attribute}", layer, used_refs)
         attr_map = mapping_attributes.get(attribute, {})
         rel_key = attr_map.get("key") or attribute
@@ -172,15 +174,15 @@ class SQLCorpus:
             and attr_type not in ("dict", "jsonb")
         ):
             ref = sql_str(f"{entity_label}.{LR}", attribute)
-            return self.add_ref(key, entity, ref, alias, joins)
+            return self.add_ref(key, entity, ref, ref, alias, joins)
         rel_tab = rel_tab or (
             f"global_attribute_{attribute}" if is_glob else f"{layer}_{attribute}"
         )
+        pointer_ref = sql_str("{}.{}", entity_alias, rel_key + "_id")
         if pointer:
-            ref = entity_alias
-            rel_key += "_id"
+            ref = pointer_ref
         else:
-            # for now we lower all table names, but maybe we should allows uppercase too?
+            # for now we lower all table names, but maybe we should allow uppercase too?
             table = RichStr(sql_str("{}.{} {}", self.schema, rel_tab.lower(), ref))
             table.meta["entity"] = entity
             # rel_alias.rel_key_id = entity.attribute_id
@@ -193,8 +195,8 @@ class SQLCorpus:
                 ent_key,
             )
             joins[table] = {**joins.get(table, {}), condition: 1}
-        ref = sql_str("{}.{}", ref, rel_key)
-        return self.add_ref(key, entity, ref, alias, joins)
+            ref = sql_str("{}.{}", ref, rel_key)
+        return self.add_ref(key, entity, ref, pointer_ref, alias, joins)
 
     def not_attribute(
         self, entity: str, layer: str, what: str, cast: str = ""
@@ -202,13 +204,13 @@ class SQLCorpus:
         """
         Column of a layer table that is not an attribute reported in corpus_template.
         """
-        key = (entity, what, False)
+        key = ("not_attribute", entity, what, False)
         entity_ref = self.layer(entity, layer)
         entity_alias = entity_ref.alias
         if key not in self.refs:
-            alias = unique_label(f"{entity_alias}_{key[1]}", layer, self.used_aliases)
-            ref = sql_str(f"{LR}.{LR}{cast}", entity_alias, key[1])
-            self.add_ref(key, entity, ref, alias, entity_ref.joins)
+            alias = unique_label(f"{entity_alias}_{what}", layer, self.used_aliases)
+            ref = sql_str(f"{LR}.{LR}{cast}", entity_alias, what)
+            self.add_ref(key, entity, ref, ref, alias, entity_ref.joins)
         return self.refs[key]
 
     def anchor(self, entity: str, layer: str, range: str) -> SQLRef:
