@@ -926,7 +926,16 @@ class QueryInfo:
         if not previous_batch:
             # If no batches done at all: just use the first one
             if not sorted_done_batches:
-                return self.all_batches[0]
+                sorted_all_batches = sorted(self.all_batches, key=lambda b: b[1])
+                # always choose rest first if least amount of tokens
+                restbatch = next(
+                    (b for b in sorted_all_batches if cast(str, b[0]).endswith("rest")),
+                    None,
+                )
+                if restbatch and restbatch[1] == sorted_all_batches[0][1]:
+                    return restbatch
+                # return smallest batch
+                return sorted_all_batches[0]
             first_done_batch = sorted_done_batches[0]
             # If some batches are done, make sure to use the first one
             return next(b for b in self.all_batches if b[0] == first_done_batch)
