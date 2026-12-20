@@ -1,0 +1,388 @@
+{
+    "schema": "swissdox_epti_0538f19753ba4303873463b0d6b3dace_2",
+    "schema_path": "swissdox_epti_0538f19753ba4303873463b0d6b3dace_2",
+    "token": "Token",
+    "segment": "Segment",
+    "document": "Document",
+    "batch": "token8",
+    "meta": {
+        "url": "",
+        "date": "June 10, 2026",
+        "name": "Swissdox EPTI",
+        "source": {
+            "en": ""
+        },
+        "authors": "Davide Ventre",
+        "license": "user-defined",
+        "version": 1,
+        "dataType": {
+            "en": ""
+        },
+        "language": "de",
+        "revision": 3,
+        "swissubase": {
+            "licence": null,
+            "keywords": "",
+            "projectId": "",
+            "requestDoi": false,
+            "versionNote": "",
+            "datasetTitle": {
+                "de": "",
+                "en": "",
+                "fr": "",
+                "it": ""
+            },
+            "resourceType": 1,
+            "apiAccessToken": null,
+            "datasetLanguage": "en",
+            "datasetDescription": "",
+            "resourceDescription": "",
+            "documentationRemarks": "",
+            "validationInformation": ""
+        },
+        "institution": {
+            "en": "LiRI at UZH"
+        },
+        "userLicense": {
+            "en": "QXMgb2YgSnVseSAyMDI2LCB0aGlzIGNvcnB1cyBpcyBvbmx5IG1lYW50IGZvciBpbnRlZ3JhdGlvbiB3aXRoIHRoZSBFUFRJIHRvb2wgYXQgaHR0cHM6Ly9lcHRpLmxpbmd1aXN0aWsudXpoLmNo"
+        },
+        "sample_query": {
+            "en": ""
+        },
+        "corpusDescription": "An education-focused subset of the Swissdox data"
+    },
+    "layer": {
+        "Token": {
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "form": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "xpos": {
+                    "type": "categorical",
+                    "values": [
+                        "NN",
+                        "VVFIN",
+                        "$,",
+                        "NE",
+                        "ADJA",
+                        "ART",
+                        "ADV",
+                        "FM",
+                        "CARD",
+                        "$.",
+                        "ADJD",
+                        "VVINF",
+                        "$(",
+                        "TRUNC",
+                        "ITJ",
+                        "VVIMP",
+                        "PPER",
+                        "APPR",
+                        "VMFIN",
+                        "KON",
+                        "PPOSAT",
+                        "PTKVZ",
+                        "KOUS",
+                        "PIAT",
+                        "VVPP",
+                        "VAFIN",
+                        "PRF",
+                        "VMINF",
+                        "APPRART",
+                        "KOUI",
+                        "PTKZU",
+                        "KOKOM",
+                        "PIS",
+                        "PWAT",
+                        "PRELS",
+                        "PTKNEG",
+                        "PDAT",
+                        "PWAV",
+                        "VVIZU",
+                        "PDS",
+                        "PWS",
+                        "PAV",
+                        "VAPP",
+                        "VAINF",
+                        "PTKA",
+                        "PRELAT",
+                        "XY",
+                        "APZR",
+                        "APPO",
+                        "PTKANT",
+                        "VAIMP",
+                        "PPOSS",
+                        "ADJNE",
+                        "VMPP"
+                    ],
+                    "nullable": false
+                },
+                "lemma": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "form_low": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "lemma_low": {
+                    "type": "text",
+                    "nullable": false
+                }
+            }
+        },
+        "Segment": {
+            "contains": "Token",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "span",
+            "attributes": {}
+        },
+        "Document": {
+            "hasMeta": true,
+            "contains": "Segment",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "meta": {
+                    "id": {
+                        "type": "number"
+                    },
+                    "head": {
+                        "type": "text"
+                    },
+                    "rubric": {
+                        "type": "text"
+                    },
+                    "subhead": {
+                        "type": "text"
+                    },
+                    "dateline": {
+                        "type": "text"
+                    },
+                    "regional": {
+                        "type": "text"
+                    },
+                    "charCount": {
+                        "type": "text"
+                    },
+                    "contentId": {
+                        "type": "text"
+                    },
+                    "confidence": {
+                        "type": "number"
+                    },
+                    "mediumCode": {
+                        "type": "text"
+                    },
+                    "mediumName": {
+                        "type": "text"
+                    },
+                    "textRegion": {
+                        "type": "text"
+                    },
+                    "mediaKanton": {
+                        "type": "text"
+                    },
+                    "mediaRegion": {
+                        "type": "text"
+                    },
+                    "mediumScope": {
+                        "type": "text"
+                    },
+                    "promethiaId": {
+                        "type": "number"
+                    },
+                    "textKantone": {
+                        "type": "text"
+                    },
+                    "textPersonen": {
+                        "type": "text"
+                    },
+                    "predictedTheme": {
+                        "type": "text"
+                    },
+                    "textIsNational": {
+                        "type": "text"
+                    },
+                    "textIsRegional": {
+                        "type": "text"
+                    },
+                    "mediumFrequency": {
+                        "type": "text"
+                    },
+                    "textIsComparing": {
+                        "type": "text"
+                    },
+                    "textKantoneCount": {
+                        "type": "number"
+                    },
+                    "educationRelevant": {
+                        "type": "text"
+                    },
+                    "doctypeDescription": {
+                        "type": "text"
+                    },
+                    "textDominantToponyms": {
+                        "type": "text"
+                    },
+                    "textTotalToponymMentions": {
+                        "type": "number"
+                    }
+                },
+                "year": {
+                    "type": "categorical",
+                    "values": [
+                        "2015",
+                        "2006",
+                        "2022",
+                        "2025",
+                        "2007",
+                        "2005",
+                        "2020",
+                        "2011",
+                        "2019",
+                        "2014",
+                        "2009",
+                        "2024",
+                        "2002",
+                        "2012",
+                        "2018",
+                        "2000",
+                        "2023",
+                        "2010",
+                        "2004",
+                        "2008",
+                        "2016",
+                        "2017",
+                        "2021",
+                        "2001",
+                        "2013",
+                        "2003"
+                    ],
+                    "nullable": false
+                },
+                "region": {
+                    "type": "categorical",
+                    "values": [],
+                    "nullable": true
+                },
+                "doctype": {
+                    "type": "categorical",
+                    "values": [
+                        "PRD",
+                        "PND",
+                        "PJO",
+                        "PLD",
+                        "PMA"
+                    ],
+                    "nullable": false
+                },
+                "kantone": {
+                    "type": "categorical",
+                    "values": [],
+                    "nullable": true
+                },
+                "pubtime": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "language": {
+                    "type": "categorical",
+                    "values": [
+                        "fr",
+                        "de"
+                    ],
+                    "nullable": false
+                }
+            }
+        }
+    },
+    "project": "0538f197-53ba-4303-8734-63b0d6b3dace",
+    "projects": [
+        "0538f197-53ba-4303-8734-63b0d6b3dace",
+        "0538f197-53ba-4303-8734-63b0d6b3dace/ecdfe847-25e2-4779-8aff-5d896230709f"
+    ],
+    "firstClass": {
+        "token": "Token",
+        "segment": "Segment",
+        "document": "Document"
+    },
+    "schema_name": "ecdfe847-25e2-4779-8aff-5d896230709f",
+    "mapping": {
+        "layer": {
+            "Token": {
+                "batches": 10,
+                "relation": "token<batch>",
+                "attributes": {
+                    "form": {
+                        "key": "form",
+                        "name": "token_form",
+                        "type": "relation"
+                    },
+                    "lemma": {
+                        "key": "lemma",
+                        "name": "token_lemma",
+                        "type": "relation"
+                    },
+                    "form_low": {
+                        "key": "form_low",
+                        "name": "token_form_low",
+                        "type": "relation"
+                    },
+                    "lemma_low": {
+                        "key": "lemma_low",
+                        "name": "token_lemma_low",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Segment": {
+                "prepared": {
+                    "relation": "prepared_Segment",
+                    "columnHeaders": [
+                        "form",
+                        "form_low",
+                        "lemma",
+                        "lemma_low",
+                        "xpos"
+                    ]
+                },
+                "relation": "segment<batch>"
+            },
+            "Document": {
+                "hasMeta": true,
+                "relation": "document",
+                "attributes": {
+                    "pubtime": {
+                        "key": "pubtime",
+                        "name": "document_pubtime",
+                        "type": "relation"
+                    }
+                }
+            }
+        },
+        "hasFTS": true,
+        "FTSvectorCols": {
+            "1": "form",
+            "2": "lemma",
+            "3": "xpos",
+            "4": "form_low",
+            "5": "lemma_low"
+        }
+    }
+}

@@ -1,0 +1,17 @@
+# Number of hits for "Lehrer" in German documents, per year
+
+Document d
+
+Segment@d s
+
+Token@s t
+    form = "Lehrer"
+
+d.language = "de"
+
+stats => analysis
+    attributes
+        d.year
+        t.form
+    functions
+        frequency

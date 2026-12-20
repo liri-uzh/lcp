@@ -1,0 +1,60 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Document",
+        "label": "d"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Segment",
+        "partOf": [
+          {
+            "partOfStream": "d"
+          }
+        ],
+        "label": "s"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Token",
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "t"
+      }
+    },
+    {
+      "constraint": {
+        "comparison": {
+          "left": {
+            "reference": "d.language"
+          },
+          "comparator": "=",
+          "right": {
+            "string": "de"
+          }
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "stats",
+      "resultsAnalysis": {
+        "attributes": [
+          {
+            "attribute": "d.year"
+          }
+        ],
+        "functions": [
+          "frequency"
+        ]
+      }
+    }
+  ]
+}

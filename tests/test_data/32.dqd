@@ -1,0 +1,15 @@
+# Number of hits for all tokens in German documents, per year
+
+Document d
+
+Segment@d s
+
+Token@s t
+
+d.language = "de"
+
+stats => analysis
+    attributes
+        d.year
+    functions
+        frequency
