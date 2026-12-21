@@ -1,0 +1,15 @@
+# Look for specific bigrams
+Segment s
+
+sequence@s bigrams
+    Token t1
+        form = "a"
+    Token t2
+        form = /^d/
+
+stats => analysis
+    attributes
+        t1.form
+        t2.form
+    functions
+        frequency

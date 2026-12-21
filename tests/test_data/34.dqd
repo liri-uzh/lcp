@@ -1,0 +1,22 @@
+# Number of hits for "die Schule" in German documents, per year
+
+Document d
+
+Segment@d s
+
+sequence@s match
+    Token t
+        form = "die"
+    Token t1
+        form = "Schule"
+
+d.language = "de"
+
+stats => analysis
+    attributes
+        d.year
+        
+        t.form
+        t1.form
+    functions
+        frequency

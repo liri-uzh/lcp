@@ -1,0 +1,19 @@
+# Main disjunction of token + sequence
+
+Segment s
+
+OR
+    Token@s
+        form = "movie"
+
+    sequence@s seq
+        Token
+            form = "the"
+        Token
+            form = "dog"
+
+res => plain
+    context
+        s
+    entities
+        *

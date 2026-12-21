@@ -1,0 +1,76 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Document",
+        "label": "d"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Segment",
+        "partOf": [
+          {
+            "partOfStream": "d"
+          }
+        ],
+        "label": "s"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Token",
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "t",
+        "constraints": [
+          {
+            "comparison": {
+              "left": {
+                "reference": "form"
+              },
+              "comparator": "=",
+              "right": {
+                "string": "Lehrer"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "constraint": {
+        "comparison": {
+          "left": {
+            "reference": "d.language"
+          },
+          "comparator": "=",
+          "right": {
+            "string": "de"
+          }
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "stats",
+      "resultsAnalysis": {
+        "attributes": [
+          {
+            "attribute": "d.year"
+          },
+          {
+            "attribute": "t.form"
+          }
+        ],
+        "functions": [
+          "frequency"
+        ]
+      }
+    }
+  ]
+}

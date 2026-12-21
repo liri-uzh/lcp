@@ -55,6 +55,7 @@ class SQLRef:
     entity: str
     ref: str
     alias: str  # alias to use in SELECT
+    pointer: str  # when lookup is involved
     joins: dict[RichStr, dict[str, int]]
 
     def __str__(self):

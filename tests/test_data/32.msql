@@ -1,0 +1,78 @@
+WITH preps AS
+  (SELECT DISTINCT ps."segment_id",
+                   ps.id_offset,
+                   ps.content,
+                   jsonb_build_object() AS annotations,
+                   s2.char_range
+   FROM swissdox_epti_0538f19753ba4303873463b0d6b3dace_2.segment8 s1
+   JOIN swissdox_epti_0538f19753ba4303873463b0d6b3dace_2."document" c ON c.char_range @> s1.char_range
+   JOIN swissdox_epti_0538f19753ba4303873463b0d6b3dace_2.segment0 s2 ON c.char_range @> s2.char_range
+   AND s2.char_range && int4range(lower(s1.char_range) - 2, upper(s1.char_range) + 2)
+   JOIN swissdox_epti_0538f19753ba4303873463b0d6b3dace_2.prepared_Segment ps ON ps."segment_id" = s2."segment_id"
+   WHERE s1."segment_id" = ANY(:sids)
+   ORDER BY s2.char_range),
+     meta AS
+  (WITH "x" AS
+     (SELECT ps.char_range,
+             ps."segment_id"
+      FROM preps ps),
+        "Segment" AS
+     (SELECT array_agg("x"."segment_id") AS "_sids",
+             "Segment"."segment_id" AS "Segment_id",
+             "Segment"."char_range" AS "char_range"
+      FROM "x"
+      LEFT JOIN "swissdox_epti_0538f19753ba4303873463b0d6b3dace_2"."segment0" "Segment" ON "Segment"."char_range" && "x"."char_range"
+      GROUP BY "Segment_id"),
+        "Document" AS
+     (SELECT array_agg("x"."segment_id") AS "_sids",
+             "Document"."document_id" AS "Document_id",
+             "Document"."char_range" AS "char_range",
+             "Document"."year" AS "year",
+             "Document"."region" AS "region",
+             "Document"."doctype" AS "doctype",
+             "Document"."kantone" AS "kantone",
+             "Document_pubtime"."pubtime" AS "pubtime",
+             "Document"."language" AS "language",
+             "Document"."meta"::JSONB->'id' AS "id",
+             "Document"."meta"::JSONB->'head' AS "head",
+             "Document"."meta"::JSONB->'rubric' AS "rubric",
+             "Document"."meta"::JSONB->'subhead' AS "subhead",
+             "Document"."meta"::JSONB->'dateline' AS "dateline",
+             "Document"."meta"::JSONB->'regional' AS "regional",
+             "Document"."meta"::JSONB->'charCount' AS "charCount",
+             "Document"."meta"::JSONB->'contentId' AS "contentId",
+             "Document"."meta"::JSONB->'confidence' AS "confidence",
+             "Document"."meta"::JSONB->'mediumCode' AS "mediumCode",
+             "Document"."meta"::JSONB->'mediumName' AS "mediumName",
+             "Document"."meta"::JSONB->'textRegion' AS "textRegion",
+             "Document"."meta"::JSONB->'mediaKanton' AS "mediaKanton",
+             "Document"."meta"::JSONB->'mediaRegion' AS "mediaRegion",
+             "Document"."meta"::JSONB->'mediumScope' AS "mediumScope",
+             "Document"."meta"::JSONB->'promethiaId' AS "promethiaId",
+             "Document"."meta"::JSONB->'textKantone' AS "textKantone",
+             "Document"."meta"::JSONB->'textPersonen' AS "textPersonen",
+             "Document"."meta"::JSONB->'predictedTheme' AS "predictedTheme",
+             "Document"."meta"::JSONB->'textIsNational' AS "textIsNational",
+             "Document"."meta"::JSONB->'textIsRegional' AS "textIsRegional",
+             "Document"."meta"::JSONB->'mediumFrequency' AS "mediumFrequency",
+             "Document"."meta"::JSONB->'textIsComparing' AS "textIsComparing",
+             "Document"."meta"::JSONB->'textKantoneCount' AS "textKantoneCount",
+             "Document"."meta"::JSONB->'educationRelevant' AS "educationRelevant",
+             "Document"."meta"::JSONB->'doctypeDescription' AS "doctypeDescription",
+             "Document"."meta"::JSONB->'textDominantToponyms' AS "textDominantToponyms",
+             "Document"."meta"::JSONB->'textTotalToponymMentions' AS "textTotalToponymMentions"
+      FROM "x"
+      LEFT JOIN "swissdox_epti_0538f19753ba4303873463b0d6b3dace_2"."document" "Document" ON "Document"."char_range" && "x"."char_range"
+      LEFT JOIN "swissdox_epti_0538f19753ba4303873463b0d6b3dace_2"."document_pubtime" "Document_pubtime" ON "Document_pubtime"."pubtime_id" = "Document"."pubtime_id"
+      GROUP BY "Document_id",
+               "Document_pubtime"."pubtime_id") SELECT jsonb_build_array("_sids", 'Segment', "Segment_id", jsonb_build_object('char_range', "Segment"."char_range")) AS res
+   FROM "Segment"
+   UNION ALL SELECT jsonb_build_array("_sids", 'Document', "Document_id", jsonb_build_object('char_range', "Document"."char_range", 'year', "Document"."year", 'region', "Document"."region", 'doctype', "Document"."doctype", 'kantone', "Document"."kantone", 'pubtime', "Document"."pubtime", 'language', "Document"."language", 'id', "Document"."id", 'head', "Document"."head", 'rubric', "Document"."rubric", 'subhead', "Document"."subhead", 'dateline', "Document"."dateline", 'regional', "Document"."regional", 'charCount', "Document"."charCount", 'contentId', "Document"."contentId", 'confidence', "Document"."confidence", 'mediumCode', "Document"."mediumCode", 'mediumName', "Document"."mediumName", 'textRegion', "Document"."textRegion", 'mediaKanton', "Document"."mediaKanton", 'mediaRegion', "Document"."mediaRegion", 'mediumScope', "Document"."mediumScope", 'promethiaId', "Document"."promethiaId", 'textKantone', "Document"."textKantone", 'textPersonen', "Document"."textPersonen", 'predictedTheme', "Document"."predictedTheme", 'textIsNational', "Document"."textIsNational", 'textIsRegional', "Document"."textIsRegional", 'mediumFrequency', "Document"."mediumFrequency", 'textIsComparing', "Document"."textIsComparing", 'textKantoneCount', "Document"."textKantoneCount", 'educationRelevant', "Document"."educationRelevant", 'doctypeDescription', "Document"."doctypeDescription", 'textDominantToponyms', "Document"."textDominantToponyms", 'textTotalToponymMentions', "Document"."textTotalToponymMentions")) AS res
+   FROM "Document")
+SELECT -1::int2 AS rstype,
+       jsonb_build_array(preps."segment_id", preps.id_offset, preps.content, preps.annotations, preps.char_range)
+FROM preps
+UNION ALL
+SELECT -2::int2 AS rstype,
+       res
+FROM meta;

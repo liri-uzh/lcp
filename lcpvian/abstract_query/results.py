@@ -5,6 +5,7 @@ from psycopg import sql
 from typing import Any, cast, Callable
 
 from .constraint import _get_constraints, Constraint, Constraints, process_set
+from .prefilter import Prefilter
 from .sequence import SQLSequence
 from .sequence_members import Sequence
 from .typed import (
@@ -50,7 +51,7 @@ ANCHORINGS = ("stream", "time", "location")
 ANALYSIS_FUNCTIONS: dict[str, tuple[list[str], str]] = {
     "frequency": ([], "aggregate"),
     "count": (["entity|attribute|layer", "partOf*"], "aggregate"),
-    "total": (["entity"], "aggregate"),
+    "total": (["layer"], "aggregate"),
     "min": (["math|attribute"], "min"),
     "max": (["math|attribute"], "max"),
     "avg": (["math|attribute"], "average"),
@@ -65,7 +66,8 @@ class AnalysisFunction:
     A class representing what's needed for an analysis function CTE
     """
 
-    def __init__(self, r: "ResultsMaker", f: dict[str, Any], groups: list[SQLRef]):
+    def __init__(self, i: int, r: "ResultsMaker", f: dict[str, Any], groups: list[SQLRef], parent: "AnalysisFunction | None" = None):
+        self.i = i
         self.r = r.r
         self.f = f
         self.type: str = "aggregate"
@@ -76,6 +78,8 @@ class AnalysisFunction:
         self.tables: dict[str, int] = {}
         self.wheres: dict[str, int] = {}
         self.select: str = ""
+        self.nested_fns: list[AnalysisFunction] = []
+        self.parent: AnalysisFunction | None = parent
 
         name: list[str] = []
         if "functionName" in f:
@@ -96,7 +100,8 @@ class AnalysisFunction:
             str_args: list[str] = []
             for na, a in enumerate(f["arguments"]):
                 allowed_types = arg_types[na].split("|")
-                type_error = f"The function {fn} does not accept an argument of type {a.__class__} ('{a}') as its {na+1} argument"
+                atype = next(x for x in a) if isinstance(a, dict) else a.__class__
+                type_error = f"The function {fn} does not accept an argument of type {atype} ('{a}') as its {na+1} argument"
                 if isinstance(a, (str, int, float)):
                     assert "math" in allowed_types, AssertionError(type_error)
                     str_args.append(str(a))
@@ -121,14 +126,16 @@ class AnalysisFunction:
                         str_args.append("DISTINCT {" + eref.alias + "}")
                         self.groups = [*groups]
                     elif fn == "total":
-                        # TOTAL OF ENTITY: DON'T GROUP BY ANY OF THIS ENTITY'S ATTRIBUTES
-                        #   SELECT count(DISTINCT x) FROM match_list GROUP BY (a0)
-                        assert any(elab == g.entity for g in groups), AssertionError(
-                            "Can only apply total to an entity that appears in attributes"
-                        )
-                        eref = self.refer("layer", elab, elay, pointer=True)
-                        str_args.append("DISTINCT {" + eref.alias + "}")
-                        self.groups = [g for g in groups if g.entity != elab]
+                        raise AssertionError("Cannot apply total on an entity")
+                        # OBSOLETE: REVISED THE MEANING OF TOTAL
+                        # # TOTAL OF ENTITY: DON'T GROUP BY ANY OF THIS ENTITY'S ATTRIBUTES
+                        # #   SELECT count(DISTINCT x) FROM match_list GROUP BY (a0)
+                        # assert any(elab == g.entity for g in groups), AssertionError(
+                        #     "Can only apply total to an entity that appears in attributes"
+                        # )
+                        # eref = self.refer("layer", elab, elay, pointer=True)
+                        # str_args.append("DISTINCT {" + eref.alias + "}")
+                        # self.groups = [g for g in groups if g.entity != elab]
                 elif "attribute" in a:
                     # ANY FUNCTION ON AN ATTRIBUTE KEEPS ALL GROUPS
                     #   SELECT fn(DISTINCT ent.att) FROM match_list GROUP BY (a0, a1, a2)
@@ -144,59 +151,74 @@ class AnalysisFunction:
                 elif "layer" in a:
                     # COUNT OF LAYER ENTITIES: NO GROUPS AT ALL
                     #   SELECT count(*) FROM schema.token1 [ CROSS JOIN (SELECT range_agg(DISTINCT po_anchor) AS anchor FROM match_list) m ]
-                    # self.groups = []
-                    assert fn == "count", AssertionError(
-                        "A layer can only be referenced form within the count function"
+                    self.groups = []
+                    assert fn in ("count", "total"), AssertionError(
+                        "A layer can only be referenced form within the 'count' or the 'total' function"
                     )
+                    self.force_own_cte = True
+                    self.r.is_simple_stats = False
+                    elay = a["layer"]
                     part_of: list[dict[str, str]] | None = (
                         None
                         if na + 1 >= len(f["arguments"])
                         else f["arguments"][na + 1]["partOf"]
                     )
-                    elay = a["layer"]
-                    self.groups = [
-                        g
-                        for g in groups
-                        if self.r.label_layer.get(g.entity) or ("", "")[0] != elay
-                    ]
-                    self.force_own_cte = True
-                    self.r.is_simple_stats = False
-                    # new join: create a unique label for it
-                    elab = self.r.unique_label(
-                        elay[0].lower(), elay, references=self.r.label_layer
-                    )
+                    part_of_lab = next(f"_{v}" for v in part_of[0].values()) if part_of else ""
+                    elab = elay.lower() + part_of_lab
                     name.append(elab)
                     eref = self.r.sql.layer(elab, elay, pointer=True)
                     for t, conds in eref.joins.items():
                         self.tables[t] = 1
                         if conds:
                             self.wheres[" AND ".join(conds)] = 1
-                    str_args.append("*")
+                    str_args.append(sql_str("{}", eref.alias))
+                    if fn == "total":
+                        # No grouping, no part of
+                        continue
+                    for g in groups:
+                        glay = (self.r.label_layer.get(g.entity) or ("", ""))[0]
+                        if not glay:
+                            continue
+                        if not _layer_contains(r.config, glay, elay):
+                            continue
+                        gref = self.r.sql.layer(g.entity, glay, pointer=True)
+                        gtable = next(t for t in gref.joins)
+                        self.tables[gtable] = 1
+                        if elay == r.token and glay == r.segment:
+                            eseg = self.r.sql.layer(elab, r.segment, pointer=True)
+                            gseg = self.r.sql.layer(g.entity, r.segment, pointer=True)
+                            self.wheres[f"{eseg} = {gseg}"] = 1
+                        else:
+                            conf_lay = cast(dict[str,dict], r.config["layer"])
+                            eancs = conf_lay[elay].get("anchoring") or {"stream": True}
+                            gancs = conf_lay[glay].get("anchoring") or {"stream": True}
+                            anc = next(a for a in ("time", "stream", "location") if eancs[a] and gancs[a])
+                            eanc = self.r.sql.anchor(elab, elay, anc)
+                            ganc = self.r.sql.anchor(g.entity, glay, anc)
+                            self.wheres[f"{ganc} && {eanc}"] = 1
+                        self.groups.append(g)
                     if part_of is not None:
                         po: dict[str, str] = part_of[0]
                         anc = next(k for k in po).removeprefix("partOf").lower()
                         eanc = self.r.sql.anchor(elab, elay, anc)
                         polab = next(v for v in po.values())
                         polay = (self.r.label_layer.get(polab) or ("", ""))[0]
+                        poref = self.r.sql.layer(polab, polay, pointer=True)
+                        self.tables[next(j for j in poref.joins)] = 1
+                        self.wheres[f"{poref} IN (SELECT DISTINCT {poref.alias} FROM fixed_parts)"] = 1
                         poanc = self.refer("anchor", polab, polay, anc)
-                        # potable = sql_str(
-                        #     "(SELECT range_agg(DISTINCT {}) AS anchor FROM match_list) m",
-                        #     poanc.alias,
-                        # )
-                        # self.tables[potable] = 1
-                        # cond = f"{eanc.ref} && m.anchor"
-                        cond = eanc.ref + " && {" + poanc.alias + "}"
+                        cond = poanc.ref + " && " + eanc.ref
                         self.wheres[cond] = 1
                         # Break here to prevent processing partOf separately
                         break
                 else:
                     # THE FUNCTION ARGUMENT IS COMPLEX: HOPE THAT RECURSION TAKES CARE OF IT
-                    embedded_function = AnalysisFunction(r, a, groups)
+                    embedded_function = AnalysisFunction(self.i, r, a, groups, parent=self)
                     self.extend_group(embedded_function.groups)
                     self.anaphors += embedded_function.anaphors
                     str_args.append(embedded_function.select)
                     name.append(embedded_function.name)
-            self.select = fn + "(" + ",".join(str_args) + ")"
+            self.select = ("count" if fn == "total" else fn) + "(" + ",".join(str_args) + ")"
             if fn == "frequency":  # special case
                 self.select = "count(*)"
                 self.groups = [*groups]
@@ -207,16 +229,37 @@ class AnalysisFunction:
                 # TODO: REVISE CTE LOGIC
                 # MATH OPERATION count(t) / total(t) NEEDS TWO DIFFERENT CTEs!
                 op = f["math"]["operation"]
-                left_fn = AnalysisFunction(r, op["left"], groups)
-                right_fn = AnalysisFunction(r, op["left"], groups)
-                self.select = f"{left_fn.select} {op['operator']} {right_fn.select}"
+                left = op["left"].get("function", op["left"])
+                right = op["right"].get("function", op["right"])
+                left_fn = AnalysisFunction(self.i, r, left, groups, parent=self)
+                right_fn = AnalysisFunction(self.i, r, right, groups, parent=self)
+                left_fn_cte = f"res{i}_{left_fn.name}"
+                right_fn_cte = f"res{i}_{right_fn.name}"
+                self.nested_fns += [left_fn, right_fn]
+                left_fn_select = left_fn.select
+                right_fn_select = right_fn.select
+                if left_fn.force_own_cte:
+                    left_fn_select = sql_str("{}.{}", left_fn_cte, "v0")
+                    if left_fn.groups:
+                        left_fn_select = f"MIN({left_fn_select})"
+                if right_fn.force_own_cte:
+                    right_fn_select = sql_str("{}.{}", right_fn_cte, "v0")
+                    if right_fn.groups:
+                        right_fn_select = f"MIN({right_fn_select})"
+                self.select = f"1.0 * {left_fn_select} {op['operator']} {right_fn_select}"
                 self.anaphors += left_fn.anaphors
                 self.anaphors += right_fn.anaphors
                 self.extend_group([*left_fn.groups, *right_fn.groups])
-                self.tables.update(left_fn.tables)
-                self.tables.update(right_fn.tables)
-                self.wheres.update(left_fn.wheres)
-                self.wheres.update(right_fn.wheres)
+                if left_fn.force_own_cte:
+                    self.tables[left_fn_cte] = 1
+                else:
+                    self.tables.update(left_fn.tables)
+                    self.wheres.update(left_fn.wheres)
+                if right_fn.force_own_cte:
+                    self.tables[right_fn_cte] = 1
+                else:
+                    self.tables.update(right_fn.tables)
+                    self.wheres.update(right_fn.wheres)
                 name.append(f"{left_fn.name}_{op['operator']}_{right_fn.name}")
         else:
             raise AssertionError(f"Invalid function to analysis ({f})")
@@ -390,7 +433,312 @@ class ResultsMaker:
                     return v
         return None
 
-    def simple_stats(self, results: QueryPart, attribs: list, n_gram: int = 0) -> None:
+    def make_constrained_n_gram(
+        self,
+        selects,
+        unit_table,
+        attribs,
+        tables,
+        wheres,
+        groups,
+        cst_args,
+        cst_kwargs,
+    ) -> None:
+        sql_corpus = cast(SQLCorpus, self.r._sql_corpus)
+        query = self.query_json["query"]
+        sequence = next(x for x in query if "sequence" in x)["sequence"]
+        members = cast(dict, sequence).get("members", [])
+        ngram_cte = ""
+        ngram_selects = []
+        ngram_table = ""
+        main_wheres = {}
+        main_replaces = {}
+        withes: dict[str, str] = {}
+        unit_labels = []
+        over_order = "OVER (ORDER BY t.token_id)"
+        first_token_segment = ""
+        # Go through each unit member
+        for n, m in enumerate(members):
+            unit = m["unit"]
+            label = unit.get("label", f"unit_{n}")
+            unit_labels.append(label)
+            # set ngram_table and over_order
+            if n == 0:
+                token_ref = sql_corpus.layer(label, self.token, pointer=True)
+                ngram_table = next(t for t in token_ref.joins)
+                over_order = f"OVER (ORDER BY {token_ref})"
+            token_segment_lab = sql_str("{}", f"{label}_{self.segment.lower()}_id")
+            token_segment = sql_corpus.layer(label, self.segment, pointer=True)
+            first_token_segment = first_token_segment or token_segment.ref
+            added_attributes = {}
+            constraints = unit.get("constraints", [])
+            for c in constraints:
+                # constrained_n_gram ensures that each constraint is a simple comparison
+                comparison = c["comparison"]
+                left = comparison["left"]
+                right = comparison["right"]
+                left_is_ref = any(x in left for x in ("reference", "attribute"))
+                ref = left if left_is_ref else right
+                aname = ref.get("reference")
+                if "attribute" in ref:
+                    aname = ref.get("attribute").removeprefix(f"{label}.")
+                added_attributes[aname] = 1
+                ref_pointer = sql_corpus.attribute(
+                    label, self.token, aname, pointer=True
+                )
+                ng_ref = sql_str("{}.{}", "ng", ref_pointer.alias)
+
+                cst = cast(
+                    Constraints,
+                    _get_constraints(
+                        cast(JSONObject, [c]),
+                        self.token,
+                        label,
+                        *cst_args,
+                        **{**cst_kwargs, "top_level": False},
+                    ),
+                )
+                cst.make()
+                conditions = cst.conditions()
+                joins = cst.joins()
+                lookup_tables = list(joins.items())
+
+                # First unit: select ngram from it
+                if n == 0:
+                    ngram_selects.append(
+                        ref_pointer.ref + sql_str(" AS {}", ref_pointer.alias)
+                    )
+                    token_pointer = str(
+                        sql_corpus.layer(label, self.token, pointer=True)
+                    )
+                    over_order = f"OVER (ORDER BY {token_pointer})"
+                # Next units: use LEAD
+                else:
+                    lead_ref = ref_pointer.ref.replace(
+                        sql_str("{}.", label), sql_str("{}.", unit_labels[0])
+                    )
+                    ngram_selects.append(
+                        f"LEAD({lead_ref}, {n}) {over_order} AS "
+                        + sql_str("{}", ref_pointer.alias)
+                    )
+                    main_wheres[f"{token_segment} = {first_token_segment}"] = 1
+
+                # Replace any occurrence of lab.attr with ng.lab_attr
+                main_replaces[ref_pointer.ref] = ng_ref
+
+                # no lookup: just use the conditions as they are
+                if len(lookup_tables) < 2:
+                    main_wheres[conditions] = 1
+                # lookup: create a CTE
+                else:
+                    attr_map = self.config["mapping"]["layer"][self.token]["attributes"].get(aname) or {}  # type: ignore
+                    att_key = cast(dict, attr_map).get("key") or aname
+                    att_tab = (
+                        cast(dict, attr_map).get("name")
+                        or f"{self.token.lower()}_{aname.lower()}"
+                    )
+                    withes[sql_str("{}", ref_pointer.alias)] = (
+                        sql_str(
+                            "SELECT {}, {} FROM {}.{} {} WHERE ",
+                            att_key,
+                            att_key + "_id",
+                            self.schema,
+                            att_tab,
+                            ref_pointer.alias,
+                        )
+                        + conditions
+                    )
+                    join_conds = set().union(*[j for j in joins.values() if isinstance(j, set)])  # type: ignore
+                    for c in join_conds:
+                        main_wheres[c] = 1
+            # Select current token's segment_id
+            if n == 0:
+                ngram_selects.append(token_segment.ref + " AS " + token_segment_lab)
+            else:
+                ngram_selects.append(
+                    f"LEAD({first_token_segment}, {n}) {over_order} AS {token_segment_lab}"
+                )
+            # Replace any occurrence of lab.segment_id with ng.lab_segment_id
+            main_replaces[token_segment.ref] = sql_str("{}.", "ng") + token_segment_lab
+
+            # now add any current token's attribute in groups
+            for g in cast(list[SQLRef], groups):
+                if g.entity != label:
+                    continue
+                quoted_alias = sql_str(" {}", g.alias)
+                if any(s.endswith(quoted_alias) for s in ngram_selects):
+                    continue
+                g_ng_ref = sql_str("{}.{}", "ng", g.alias)
+                ref_template = (
+                    "{ref}" if n == 0 else f"LEAD({{ref}}, {n}) {over_order}"
+                ) + f" AS {quoted_alias}"
+                # lookup
+                if len(g.joins) > 1:
+                    p = g.pointer
+                    if n > 0:
+                        # replace t2. with t1. in LEAD(...)
+                        to_replace = sql_str("{}.", g.entity)
+                        replace_with = sql_str("{}.", unit_labels[0])
+                        p = g.pointer.replace(to_replace, replace_with)
+                    ngram_selects.append(ref_template.format(ref=p))
+                    main_replaces[g.pointer] = g_ng_ref
+                # non-lookup
+                else:
+                    ngram_selects.append(ref_template.format(ref=g.ref))
+                    main_replaces[g.ref] = g_ng_ref
+        # Now build the ngram CTE
+        vec_segment = sql_corpus.layer("vec", self.segment, pointer=True)
+        batch_suffix = self.batch.removeprefix(self.token.lower())
+        vec_table = sql_str(
+            "{}.{} AS {}", self.schema, "fts_vector" + batch_suffix, "vec"
+        )
+        vec_vector = sql_str("{}.{}", "vec", "vector")
+        prefilter = Prefilter([{"sequence": sequence}], self.conf, dict(), "")
+        prefilter_conjuncts = prefilter._prefilter_conjuncts()
+        if all(p == "(!1a|1a)" for p in prefilter_conjuncts):
+            ngram_cte = f"""ngram AS (
+                SELECT {', '.join(ngram_selects)}
+                FROM {ngram_table}
+            )"""
+        else:
+            prefilter_made = " <1> ".join(prefilter_conjuncts)
+            ngram_cte = f"""ngram AS (
+                SELECT {', '.join(ngram_selects)}
+                FROM {ngram_table}
+                CROSS JOIN {vec_table}
+                WHERE {vec_vector} @@ E'{prefilter_made}'
+                AND {vec_segment} = {first_token_segment}
+            )"""
+        # sequence's part of
+        seq_part_of = cast(dict, sequence).get("partOf") or []
+        for po in seq_part_of:
+            k, v = next(x for x in po.items())
+            container_layer = cast(str, self.r.label_layer[v][0])
+            if container_layer == self.segment:
+                # simple t.segment_id = s.segment_id
+                segment_segment = sql_corpus.layer(v, self.segment, pointer=True)
+                wheres[f"{first_token_segment} = {segment_segment}"] = 1
+                continue
+            if _layer_contains(self.config, container_layer, self.token):
+                # not explicitly anchored to segment: force use of segment's FK still
+                anon_seg = self.r.unique_label(
+                    "anonymous_segment", self.segment, self.r.label_layer
+                )
+                segment_sql = sql_corpus.layer(anon_seg, self.segment)
+                segment_table = next(j for j in segment_sql.joins)
+                # transfer partOf to segment
+                unit_table[f"{segment_table}" + sql_str(" {}", segment_sql.alias)] = [k]
+                wheres[f"{segment_sql.pointer} = {first_token_segment}"] = 1
+                continue
+            # weird part of (e.g. part of a named entity) > use anchor
+            anc = cast(str, k).removeprefix("partOf").lower()
+            container_ref = sql_corpus.anchor(v, container_layer, anc)
+            contained_ref = sql_corpus.anchor(label, self.token, anc)
+            wheres[f"{container_ref} && {contained_ref}"] = 1
+        # All other part-of's
+        for label, part_ofs in unit_table.values():
+            if not part_ofs:
+                continue
+            for po in part_ofs:
+                k, v = next(x for x in po.items())
+                container_layer = cast(str, self.r.label_layer[v][0])
+                contained_layer = cast(str, self.r.label_layer[label][0])
+                if container_layer == self.segment and contained_layer == self.token:
+                    token_segment = sql_corpus.layer(label, self.segment, pointer=True)
+                    segment_segment = sql_corpus.layer(v, self.segment, pointer=True)
+                    wheres[f"{token_segment} = {segment_segment}"] = 1
+                    continue
+                anc = cast(str, k).removeprefix("partOf").lower()
+                container_ref = sql_corpus.anchor(v, container_layer, anc)
+                contained_ref = sql_corpus.anchor(label, contained_layer, anc)
+                wheres[f"{container_ref} && {contained_ref}"] = 1
+        # all CROSS tables
+        crosses = {w: 1 for w in withes}
+        for t in [*unit_table, *tables]:
+            if any(t.endswith(sql_str(" {}", x)) for x in unit_labels):
+                continue
+            if any(t.endswith(f" {x}") for x in withes):
+                continue
+            crosses[t] = 1
+        # main WHERE
+        wheres_replaced = {}
+        for w in [*wheres, *main_wheres]:
+            new_w = w
+            for original, updated in main_replaces.items():
+                new_w = new_w.replace(original, updated)
+            wheres_replaced[new_w] = 1
+        all_ctes = [f"{name} AS ({content})" for name, content in withes.items()]
+        all_ctes.append(ngram_cte)
+        main_query = f"""SELECT 1::int2 AS rstype,
+        jsonb_build_array(FALSE, {', '.join(selects)})
+        FROM ngram ng
+        CROSS JOIN {' CROSS JOIN '.join(crosses)}
+        WHERE {' AND '.join(wheres_replaced)}
+        """
+        group_by = []
+        for g in groups:
+            gref = g.ref
+            for original, updated in main_replaces.items():
+                gref = gref.replace(original, updated)
+            group_by.append(gref)
+        self.r.meta_json = {"result_sets": attribs}
+        self.r.needed_results = """WITH {ctes},
+            res1 AS (
+                {query}
+                GROUP BY {group}
+            ),
+            res0 AS (
+                SELECT 0::int2 AS rstype,
+                        jsonb_build_array(count(res1.*))
+                FROM res1
+            )
+        """.format(
+            ctes=",\n".join(all_ctes), query=main_query, group=", ".join(group_by)
+        )
+
+    def constrained_n_gram(self, plain_n_gram) -> bool:
+        """
+        Return whether a stats query contains a simple sequence of simple constrained tokens
+        Each unit in the sequence must only have simple = or != conditions on one of its attributes
+        """
+        if plain_n_gram > 0:
+            return False
+        query = self.query_json["query"]
+        sequences = [x for x in query if "sequence" in x]
+        if not sequences or len(sequences) > 1:
+            return False
+        sequence: dict = cast(dict, sequences[0]["sequence"])
+        members = cast(list[dict], sequence.get("members", []))
+        for n, m in enumerate(members):
+            unit: dict | None = m.get("unit")
+            if not unit or unit.get("layer") != self.token:
+                return False
+            label = unit.get("label") or f"{self.token}_{n}"
+            constraints: list[dict] = unit.get("constraints", [])
+            for c in constraints:
+                comparison: dict | None = c.get("comparison")
+                if not comparison:
+                    return False
+                dummy_constraint = self.get_dummy_constraint(label, self.token)
+                left = comparison.get("left") or {}
+                right = comparison.get("right") or {}
+                left_is_ref = any(x in left for x in ("reference", "attribute"))
+                right_is_ref = any(x in right for x in ("reference", "attribute"))
+                if not left_is_ref and not right_is_ref:
+                    return False
+                if left_is_ref and right_is_ref:
+                    return False
+                _, left_info = dummy_constraint.get_sql_expr(left, label)
+                _, right_info = dummy_constraint.get_sql_expr(right, label)
+                left_is_token = left_is_ref and left_info.get("layer") == self.token
+                right_is_token = right_is_ref and right_info.get("layer") == self.token
+                if not left_is_token and not right_is_token:
+                    return False
+        return True
+
+    def simple_stats(
+        self, results: QueryPart, attribs: list, plain_n_gram: int = 0
+    ) -> None:
         """
         Generates a full SQL query for simple statistics,
         i.e. no reference to the match_list table
@@ -400,7 +748,7 @@ class ResultsMaker:
         funcs, groups, meta, filters_meta = self.analysis(
             1, result.get("label", "res1"), r
         )
-        simple = """WITH res1 AS (
+        sql_query = """WITH res1 AS (
             SELECT 1::int2 AS rstype,
                     jsonb_build_array(FALSE, """
         selects: list[str] = []
@@ -408,20 +756,20 @@ class ResultsMaker:
             selects += [g.ref for g in groups]
         formats: dict[str, str] = {}
         for f in funcs:
-            if n_gram > 0:
+            if plain_n_gram > 0:
                 # If looking for a plain n-gram: count the number of tokens in each segment
                 # minus 1 - the length of the n-gra
                 content = sql_str(
                     "{}.content", "n gram"
                 )  # label with a space: cannot be generated by user
                 selects.append(
-                    f"sum(greatest(0, jsonb_array_length({content}) - {n_gram-1}))"
+                    f"sum(greatest(0, jsonb_array_length({content}) - {plain_n_gram-1}))"
                 )
                 continue
             selects.append(f.select)
             formats = {a.alias: a.ref for a in f.anaphors}
             formats.update({g.alias: g.ref for g in groups})
-        simple += ",".join(selects) + ")"  # Close jsonb_...
+        sql_query += ",".join(selects) + ")"  # Close jsonb_...
         # Common (keyword-)arguments for creating an SQL reference
         cst_args: tuple[Config, SQLCorpus] = (
             self.conf,
@@ -435,10 +783,13 @@ class ResultsMaker:
         }
         tables: dict[str, int | tuple[str, set]] = {}  # map tables to part of's
         wheres: dict[str, int] = {}
+        is_constrained_n_gram = self.constrained_n_gram(plain_n_gram)
         unit_tables: dict[str, tuple[str, list[dict]]] = {}
         # List all the constraints from the main query
         for q in self.query_json["query"]:
-            if n_gram > 0 and "sequence" in q:
+            if "sequence" in q:
+                if plain_n_gram == 0 or is_constrained_n_gram:
+                    continue
                 # If looking for a plain n-gram: count the number of tokens in each segment
                 # minus 1 - the length of the n-gram > fastest is to use prepared_segment
                 seq_lab = "n gram"  # label with a space: cannot be generated by user
@@ -533,7 +884,20 @@ class ResultsMaker:
             else 1
         )
         sorted_ut = sorted(unit_tables, key=cmp_to_key(ut_sorter))
+        if is_constrained_n_gram:
+            self.make_constrained_n_gram(
+                selects,
+                unit_tables,
+                attribs,
+                tables,
+                wheres,
+                groups,
+                cst_args,
+                cst_kwargs,
+            )
+            return
         from_table = ""
+        # write the part-of and conditions of the unit constraints
         for unit_table in sorted_ut:
             lab, part_ofs = unit_tables[unit_table]
             lay = (self.r.label_layer.get(lab) or ("", ""))[0]
@@ -558,7 +922,7 @@ class ResultsMaker:
             # First write the main FROM table
             if not from_table:
                 from_table = unit_table
-                simple += "\nFROM " + unit_table
+                sql_query += "\nFROM " + unit_table
                 for poc in part_of_conds:
                     wheres[poc] = 1
                 continue
@@ -573,29 +937,30 @@ class ResultsMaker:
             ands = " AND ".join([*part_of_conds, *unit_specficic_conds])
             # Token-in-segment: JOIN ON (t.seg_id = s.seg_id)
             if lay == self.token and in_segment:
-                simple += f"\nJOIN {unit_table} ON ({ands})"
+                sql_query += f"\nJOIN {unit_table} ON ({ands})"
                 continue
             # Any other unit: CROSS JOIN LATERAL
-            simple += f"\nCROSS JOIN LATERAL (SELECT * FROM {unit_table}"
+            sql_query += f"\nCROSS JOIN LATERAL (SELECT * FROM {unit_table}"
             if ands:
-                simple += f" WHERE {ands}"
-            simple += sql_str(") {}", lab)
+                sql_query += f" WHERE {ands}"
+            sql_query += sql_str(") {}", lab)
+        # join all the tables
         for t in tables:
             if t in unit_tables:
                 continue
-            simple += "\nCROSS JOIN " + t
+            sql_query += "\nCROSS JOIN " + t
         if wheres:
-            simple += "\nWHERE "
+            sql_query += "\nWHERE "
         for w in wheres:
             if not w.strip():
                 continue
-            simple += f"({w}) AND "
+            sql_query += f"({w}) AND "
         if wheres:
-            simple = simple.removesuffix(" AND ")
+            sql_query = sql_query.removesuffix(" AND ")
         if groups:
-            simple += f"\nGROUP BY ({','.join(g.ref for g in groups)})"
+            sql_query += f"\nGROUP BY ({','.join(g.ref for g in groups)})"
         # TODO: change this for a sum when frequency is in functions?
-        simple += """
+        sql_query += """
         ),
         res0 AS (
             SELECT 0::int2 AS rstype,
@@ -603,7 +968,7 @@ class ResultsMaker:
             FROM res1
         )"""
         self.r.meta_json = {"result_sets": attribs}
-        self.r.needed_results = simple.format(**formats)
+        self.r.needed_results = sql_query.format(**formats)
 
     def results(self) -> tuple[QueryJSON, QueryData]:
         """
@@ -622,7 +987,7 @@ class ResultsMaker:
         if not results:
             raise ValueError("Results needed in JSON")
 
-        seq_is_plain_ngram = (
+        ngram_plain_len = (
             0  # 0 if not looking for a plain n-gram, otherwise length of n-gram
         )
 
@@ -635,9 +1000,8 @@ class ResultsMaker:
                 legal_refs.add(cast(dict, obj["unit"]).get("label", ""))
             elif "sequence" in obj:
                 sequence: dict[str, Any] = cast(dict[str, Any], obj["sequence"])
-                if "repetition" in sequence and _parse_repetition(
-                    sequence.get("repetition", "1")
-                ) != (1, 1):
+                rep = _parse_repetition(sequence.get("repetition", "1"))
+                if rep != (1, 1):
                     self.r.is_simple_stats = False
                     continue
                 legal_refs.add(sequence.get("label", ""))
@@ -645,14 +1009,14 @@ class ResultsMaker:
                 for m in members:
                     if "unit" in m:
                         legal_refs.add(m["unit"].get("label", ""))
-                        if not m["unit"].get("constraint"):
-                            seq_is_plain_ngram += 1
+                        if not m["unit"].get("constraints"):
+                            ngram_plain_len += 1
                         else:
-                            self.r.is_simple_stats = False
-                            seq_is_plain_ngram = 0
+                            # self.r.is_simple_stats = False
+                            ngram_plain_len = 0
                     else:
                         self.r.is_simple_stats = False
-                        seq_is_plain_ngram = 0
+                        ngram_plain_len = 0
             elif "set" in obj:
                 self.r.is_simple_stats = False
                 legal_refs.add(cast(dict, obj["set"]).get("label", ""))
@@ -751,7 +1115,7 @@ class ResultsMaker:
 
         self.r.is_simple_stats = self.r.is_simple_stats and n_analyses < 2
         if self.r.is_simple_stats:
-            self.simple_stats(results, attribs, seq_is_plain_ngram)
+            self.simple_stats(results, attribs, ngram_plain_len)
             return self.query_json, self.r
 
         strings.append(COUNTER)
@@ -911,10 +1275,17 @@ class ResultsMaker:
         groups_alias_to_code: dict[str, str] = {
             g.alias: f"g{n}" for n, g in enumerate(groups)
         }
+        ungrouped_funcs: dict[str, list[AnalysisFunction]] = {}
         funcs_by_groups: dict[str, list[AnalysisFunction]] = {}
+        f_names = []
         for f in funcs:
+            f_names.append(f.name)
+            for subf in f.nested_fns:
+                if not subf.force_own_cte:
+                    continue
+                ungrouped_funcs[subf.name] = [subf]
             if f.force_own_cte:
-                funcs_by_groups[f.name] = [f]
+                ungrouped_funcs[f.name] = [f]
                 continue
             fgs_key = "_".join(
                 f"g{n}"
@@ -922,21 +1293,32 @@ class ResultsMaker:
                 if any(g.alias == g2.alias for g2 in f.groups)
             )
             funcs_by_groups[fgs_key] = [*funcs_by_groups.get(fgs_key, []), f]
-        main_fn_selects: list[str] = []
+        main_fn_selects: list[tuple[str,str]] = []
         ctes: list[str] = []
-        for gg, fs in funcs_by_groups.items():
+        for gg, fs in {**ungrouped_funcs, **funcs_by_groups}.items():
             cte = f"res{i}_{gg} AS ("
             fgs = fs[0].groups
+            own_from = not fgs or len(fs) == 1 and fs[0].force_own_cte
             select_groups = [
-                sql_str(
-                    "{}.{} AS {}", from_table, g.alias, groups_alias_to_code[g.alias]
+                g.ref + sql_str(" AS {}", groups_alias_to_code[g.alias])
+                if own_from
+                else sql_str(
+                    "{}.{} AS {}",
+                    from_table,
+                    g.alias,
+                    groups_alias_to_code[g.alias]
                 )
                 for g in fgs
             ]
             select_funcs = [f"{f.select} AS v{n}" for n, f in enumerate(fs)]
-            main_fn_selects += [f"res{i}_{gg}.v{n}" for n, _ in enumerate(fs)]
+            # Add selects to main only if f is in funcs (i.e. not just nested)
+            main_fn_selects += [
+                (f.name, f"res{i}_{gg}.v{n}")
+                for n, f in enumerate(fs)
+                if f.name in f_names
+            ]
             cte += f"\n    SELECT {', '.join([*select_groups, *select_funcs])}"
-            if fgs:
+            if not own_from:
                 cte += sql_str("\nFROM {}", from_table)
             joins: dict[str, int] = {}
             wheres: dict[str, int] = {}
@@ -944,7 +1326,7 @@ class ResultsMaker:
                 joins.update(f.tables)
                 wheres.update({w.strip(): 1 for w in f.wheres if w.strip()})
             if joins:
-                if not fgs:
+                if own_from:
                     first_j = next(j for j in joins)
                     joins.pop(first_j)
                     cte += "\nFROM " + first_j
@@ -955,10 +1337,37 @@ class ResultsMaker:
                 cte += sql_str("\nFROM {}", from_table)
             if wheres:
                 cte += "\nWHERE " + " AND ".join(wheres)
-            if gg:
-                groups_str = ", ".join(
-                    sql_str("{}.{}", from_table, g.alias) for g in fgs
-                )
+            groups_str = ", ".join(
+                g.ref if own_from else sql_str("{}.{}", from_table, g.alias) for g in fgs
+            )
+            if groups_str:
+                fg_aliases = {fg.alias for fg in fgs}
+                # Handle any nested function
+                for f in fs:
+                    if f not in funcs:
+                        continue
+                    for nf in f.nested_fns:
+                        if not nf.force_own_cte:
+                            continue
+                        nf_table = f"res{nf.i}_{nf.name}"
+                        if not nf.groups:
+                            # add a dummy group by for nested fns without grouping
+                            groups_str += ", " + sql_str("{}.{}", nf_table, "v0")
+                            continue
+                        # add a conditions for all relevant groups
+                        nfg_cond = " AND " if wheres else "\nWHERE "
+                        cte += (
+                            nfg_cond +
+                            " AND ".join(
+                                sql_str(
+                                    f"{nf_table}.{{}} = {from_table}.{{}}",
+                                    groups_alias_to_code[nfg.alias],
+                                    nfg.alias
+                                )
+                                for nfg in nf.groups
+                                if nfg.alias in fg_aliases
+                            )
+                        )
                 cte += f"\n GROUP BY ({groups_str})"
             cte += "\n)"
             cte_format_kwargs = {a.alias: a.alias for f in fs for a in f.anaphors}
@@ -986,24 +1395,31 @@ class ResultsMaker:
             for g in groups
         )
         main_cte += ", "  # between groups and funcs
-        main_cte += ", ".join(main_fn_selects)
+        sorted_main_fn_selects = sorted(
+            main_fn_selects,
+            key=lambda x: next(n for n, y in enumerate(funcs) if y.name == x[0])
+        )
+        main_cte += ", ".join(s for _, s in sorted_main_fn_selects)
         main_cte += ")"  # close jsonb_build_array
         main_cte += sql_str("\nFROM {}", largest_group_cte)
-        for gg, fs in funcs_by_groups.items():
-            if gg == largest_group:
+        for gg, fs in {**funcs_by_groups, **ungrouped_funcs}.items():
+            if not any(f.name in f_names for f in fs):
                 continue
             fgs = fs[0].groups
+            cte_name = sql_str("{}", f"res{i}_{gg}")
+            # No need to join the largest group's CTE: it's already "FROM"
+            if gg == largest_group:
+                continue
             if not fgs:
                 # TODO: HANDLE THIS, THERE MAY BE MULTIPLE TOTALs
-                main_cte += f"\nCROSS JOIN res{i}_{gg}"
+                main_cte += f"\nCROSS JOIN {cte_name}"
             else:
-                main_cte += f"\nJOIN res{i}_{gg} ON ("
+                main_cte += f"\nJOIN {cte_name} ON ("
                 main_cte += " AND ".join(
                     sql_str(
-                        "{}.{} = {}.{}",
+                        "{}.{} = "+cte_name+".{}",
                         largest_group_cte,
                         groups_alias_to_code[g.alias],
-                        f"res{i}_{gg}",
                         groups_alias_to_code[g.alias],
                     )
                     for g in fgs
@@ -1013,23 +1429,26 @@ class ResultsMaker:
         ctes.append(main_cte)
         return ctes
 
-    def parse_attribute(self, att: dict[str, str]) -> tuple[str, RefInfo, SQLRef]:
-        alab = att["attribute"].split(".")[0]
-        alay = (self.r.label_layer.get(alab) or ("", ""))[0]
-        dummy_constraint = Constraint(
+    def get_dummy_constraint(self, label: str, layer: str):
+        return Constraint(
             {},
             "",
             {},
-            alab,
-            alay,
+            label,
+            layer,
             self.conf,
             "",
             self.r.label_layer,
             self.r.entities,
         )
+
+    def parse_attribute(self, att: dict[str, str]) -> tuple[str, RefInfo, SQLRef]:
+        alab = att["attribute"].split(".")[0]
+        alay = (self.r.label_layer.get(alab) or ("", ""))[0]
+        dummy_constraint = self.get_dummy_constraint(alab, alay)
         ref, ref_info = dummy_constraint.get_sql_expr(att)
         sql_ref: SQLRef = ref_info.get("sql") or SQLRef(
-            alab, att["attribute"], alab, {}
+            alab, att["attribute"], alab, att["attribute"], {}
         )
         if ref != sql_ref.ref and ref.startswith(sql_ref.ref):
             # complex attribute (probably global attribute)
@@ -1083,26 +1502,26 @@ class ResultsMaker:
         for f in functions:
             if f == "frequency":
                 func = AnalysisFunction(
-                    self, {"functionName": "frequency", "arguments": []}, groups
+                    i, self, {"functionName": "frequency", "arguments": []}, groups
                 )
                 funcs.append(func)
             if not isinstance(f, dict):
                 continue
-            # If counting the lowest layer there is only one entity of the lowest layer in the query,
+            # If counting the lowest layer and there is only one entity of the lowest layer in the query,
             # counting it is practically equivalent to frequency
             if f.get("functionName") == "count":
                 count_arg: dict = (f.get("arguments") or [{}])[0]
                 count_arg_lab = count_arg.get("entity") or ""
                 count_arg_lay = (self.r.label_layer.get(count_arg_lab) or ("", ""))[0]
-                if count_arg_lay == lowest_layer and n_lowest_layer == 1:
+                if count_arg_lay == lowest_layer and n_lowest_layer == 1 and len(functions) == 1:
                     func = AnalysisFunction(
-                        self, {"functionName": "frequency", "arguments": []}, groups
+                        i, self, {"functionName": "frequency", "arguments": []}, groups
                     )
                     funcs.append(func)
                     continue
             # Complex parse
             self.r.is_simple_stats = False
-            func = AnalysisFunction(self, f, groups)
+            func = AnalysisFunction(i, self, f, groups)
             funcs.append(func)
         group_attribs = [{"name": g.alias, "type": g.ref} for g in groups]
         func_attribs = [{"name": f.name, "type": f.type} for f in funcs]
@@ -1415,7 +1834,7 @@ WHERE {ent_stream_ref} && {cont_tok_stream_ref}
             right_str = next(x for x in cast(dict, right).values())
             if not left_str or not right_str:
                 continue
-            if left_str == "frequency":
+            if left_str in ("frequency", "rank"):
                 out.append(
                     {
                         "comparison": {

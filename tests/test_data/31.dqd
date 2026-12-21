@@ -1,0 +1,24 @@
+# Look for a 3-gram with constraints on lemma, form and xpos2
+
+Document d
+    classCode = /^W/
+
+Segment@d s
+
+sequence@s seq
+    Token t1
+        xpos2 = "ART"
+    Token t2
+        xpos2 = "ADJ"
+        lemma = "true"
+    Token t3
+        xpos2 = "SUBST"
+        form = /^d/
+
+nounDist => analysis
+    attributes
+        t1.form
+        t2.form
+        t3.form
+    functions
+        frequency

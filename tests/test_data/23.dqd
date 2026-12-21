@@ -13,4 +13,4 @@ stats => analysis
         b.year
     functions
         frequency
-        count(Token)
+        total(Token)

@@ -572,10 +572,13 @@ class QueryMaker:
                 log_exp = constraint.get("logicalExpression", {})
                 log_args = log_exp.get("args", [])
                 is_disj = log_exp.get("naryOperator") == "OR"
+                has_unit_or_sequence = any(
+                    "sequence" in x or "unit" in x for x in log_args
+                )
                 none_quantified = not any(
                     "quantor" in x.get("unit", x.get("sequence", {})) for x in log_args
                 )
-                if is_disj and none_quantified:
+                if is_disj and has_unit_or_sequence and none_quantified:
                     disjunctions.append(log_args)
                 else:
                     self.constraint(constraint)

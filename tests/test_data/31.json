@@ -1,0 +1,150 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Document",
+        "label": "d",
+        "constraints": [
+          {
+            "comparison": {
+              "left": {
+                "reference": "classCode"
+              },
+              "comparator": "=",
+              "right": {
+                "regex": {
+                  "pattern": "^W"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "unit": {
+        "layer": "Segment",
+        "partOf": [
+          {
+            "partOfStream": "d"
+          }
+        ],
+        "label": "s"
+      }
+    },
+    {
+      "sequence": {
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "seq",
+        "members": [
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t1",
+              "constraints": [
+                {
+                  "comparison": {
+                    "left": {
+                      "reference": "xpos2"
+                    },
+                    "comparator": "=",
+                    "right": {
+                      "string": "ART"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t2",
+              "constraints": [
+                {
+                  "comparison": {
+                    "left": {
+                      "reference": "xpos2"
+                    },
+                    "comparator": "=",
+                    "right": {
+                      "string": "ADJ"
+                    }
+                  }
+                },
+                {
+                  "comparison": {
+                    "left": {
+                      "reference": "lemma"
+                    },
+                    "comparator": "=",
+                    "right": {
+                      "string": "true"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t3",
+              "constraints": [
+                {
+                  "comparison": {
+                    "left": {
+                      "reference": "xpos2"
+                    },
+                    "comparator": "=",
+                    "right": {
+                      "string": "SUBST"
+                    }
+                  }
+                },
+                {
+                  "comparison": {
+                    "left": {
+                      "reference": "form"
+                    },
+                    "comparator": "=",
+                    "right": {
+                      "regex": {
+                        "pattern": "^d"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "nounDist",
+      "resultsAnalysis": {
+        "attributes": [
+          {
+            "attribute": "t1.form"
+          },
+          {
+            "attribute": "t2.form"
+          },
+          {
+            "attribute": "t3.form"
+          }
+        ],
+        "functions": [
+          "frequency"
+        ]
+      }
+    }
+  ]
+}

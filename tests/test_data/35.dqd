@@ -1,0 +1,21 @@
+# Number of hits for "die Schule" in German documents from the northwest, per year and canton
+
+Document d
+
+Segment@d s
+
+sequence@s match
+    Token t
+        form = "die"
+    Token t1
+        form = "Schule"
+
+d.language = "de"
+d.textRegion = "nordwestschweiz"
+
+stats => analysis
+    attributes
+        d.year
+        d.mediaKanton
+    functions
+        frequency 

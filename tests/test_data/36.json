@@ -1,0 +1,89 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Document",
+        "label": "d"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Segment",
+        "partOf": [
+          {
+            "partOfStream": "d"
+          }
+        ],
+        "label": "s"
+      }
+    },
+    {
+      "sequence": {
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "match",
+        "members": [
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t"
+            }
+          },
+          {
+            "unit": {
+              "layer": "Token",
+              "label": "t1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "constraint": {
+        "comparison": {
+          "left": {
+            "reference": "d.language"
+          },
+          "comparator": "=",
+          "right": {
+            "string": "de"
+          }
+        }
+      }
+    },
+    {
+      "constraint": {
+        "comparison": {
+          "left": {
+            "reference": "d.textRegion"
+          },
+          "comparator": "=",
+          "right": {
+            "string": "nordwestschweiz"
+          }
+        }
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "stats",
+      "resultsAnalysis": {
+        "attributes": [
+          {
+            "attribute": "d.year"
+          },
+          {
+            "attribute": "d.mediaKanton"
+          }
+        ],
+        "functions": [
+          "frequency"
+        ]
+      }
+    }
+  ]
+}
