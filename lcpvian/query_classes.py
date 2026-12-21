@@ -476,7 +476,7 @@ class Request:
             if isinstance(results["0"][k], RedisDict):
                 results["0"][k] = results["0"][k].to_dict()
         try:
-            stats_key = f"{qi.hash}::stats"
+            stats_key = qi.get_stats_key()
             _, stats_res = qi.get_from_cache(stats_key)
             results.update(stats_res)
         except:
@@ -1045,6 +1045,15 @@ class QueryInfo:
     def total_results_so_far(self) -> int:
         return sum(nlines for _, nlines in self.query_batches.values())
 
+    def get_stats_key(self) -> str:
+        json_results = list(self.json_query["results"])
+        filters_str = json.dumps([[
+            r["resultsAnalysis"].get("filter", []) for r in json_results
+            if "resultsAnalysis" in r
+        ]])
+        stats_hash = hasher(self.hash + filters_str)
+        return f"{stats_hash}::stats"
+
     def sort_analysis(
         self, meta_json: dict, key: int, rows: ResultsValue
     ) -> ResultsValue:
@@ -1075,7 +1084,7 @@ class QueryInfo:
         if not self.stats_keys:
             return
         batch_name: str = batch[0]
-        stats_key = f"{self.hash}::stats"
+        stats_key = self.get_stats_key()
         try:
             stats_batches, stats_results = self.get_from_cache(stats_key)
             if batch_name in stats_batches:

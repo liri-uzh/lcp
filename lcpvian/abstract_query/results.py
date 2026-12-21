@@ -1834,7 +1834,7 @@ WHERE {ent_stream_ref} && {cont_tok_stream_ref}
             right_str = next(x for x in cast(dict, right).values())
             if not left_str or not right_str:
                 continue
-            if left_str == "frequency":
+            if left_str in ("frequency", "rank"):
                 out.append(
                     {
                         "comparison": {

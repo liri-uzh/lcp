@@ -415,7 +415,10 @@ def _apply_filter(
         (
             n
             for n, a in enumerate(attributes)
-            if cast(str, a.get("name") or "").replace(".", "_") == name
+            if (
+                name == "rank" and a.get("type") == "aggregate"
+                or cast(str, a.get("name") or "").replace(".", "_") == name
+            )
         ),
         -1,
     )
@@ -429,9 +432,9 @@ def _apply_filter(
             num = float(num)
         except:
             raise TypeError(f"The filter value {num} is not a valid numerical value")
-    for r in result:
-        total = r[idx + 1]
-        res = OPS[op](total, num)
+    for n, r in enumerate(sorted(result, key=lambda x: x[idx], reverse=True)):
+        value = n if name == "rank" else r[idx + 1]
+        res = OPS[op](value, num)
         if res and r not in out:
             out.append(r)
     return out

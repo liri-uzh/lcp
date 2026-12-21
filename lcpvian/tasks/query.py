@@ -222,10 +222,11 @@ async def do_batch(ctx, qhash: str, batch: list):
             qi.get_from_cache(batch_hash)
             print(f"Retrieved query from cache: {batch_name} -- {batch_hash}")
         except:
-            print(f"No job in cache for {batch_name}, running it now")
+            logging.debug(f"No job in cache for {batch_name}, running it now")
             qi.running_batches[batch_name] = 1
             await qi.run_query_on_batch(batch, ctx=ctx)
             batch_hash, _ = qi.query_batches.get(batch_name, ("", 0))
+            logging.debug(f"Query job for {batch_name} now complete")
         min_offset = min(r.offset for r in qi.requests) if qi.requests else 0
         await qi.run_aggregate(min_offset, batch)
         await qi.publish(batch_name, "main")
