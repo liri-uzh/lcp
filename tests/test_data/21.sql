@@ -30,23 +30,26 @@ WITH RECURSIVE fixed_parts AS
   (SELECT DISTINCT 1::int2 AS rstype,
                    jsonb_build_array("s", jsonb_build_array("t1") , array[lower(match_list."s_char_range"), upper(match_list."s_char_range")])
    FROM match_list) ,
+               res2_count_token_b AS
+  (SELECT "b"."meta"->>'year' AS "g0",
+          count("token_b") AS v0
+   FROM "text_berg_korpus_echo_des_alples_1e01737e3ada4407892cb804a7ce5900_1"."token8" "token_b"
+   CROSS JOIN "text_berg_korpus_echo_des_alples_1e01737e3ada4407892cb804a7ce5900_1"."book" "b"
+   WHERE "b"."char_range" && "token_b"."char_range"
+     AND "b"."book_id" IN
+       (SELECT DISTINCT b
+        FROM fixed_parts)
+   GROUP BY ("b"."meta"->>'year')),
                res2_g0 AS
   (SELECT "match_list"."b_year" AS "g0",
           count(*) AS v0
    FROM "match_list"
    GROUP BY ("match_list"."b_year")),
-               res2_count_t AS
-  (SELECT "match_list"."b_year" AS "g0",
-          count(*) AS v0
-   FROM "match_list"
-   CROSS JOIN "text_berg_korpus_echo_des_alples_1e01737e3ada4407892cb804a7ce5900_1"."token8" "t"
-   WHERE "t"."char_range" && b_char_range
-   GROUP BY ("match_list"."b_year")),
                res2 AS
   (SELECT 2::int2 AS rstype,
-          jsonb_build_array(FALSE, "res2_g0"."g0", res2_g0.v0, res2_count_t.v0)
+          jsonb_build_array(FALSE, "res2_g0"."g0", res2_g0.v0, res2_count_token_b.v0)
    FROM "res2_g0"
-   JOIN res2_count_t ON ("res2_g0"."g0" = "res2_count_t"."g0")) ,
+   JOIN "res2_count_token_b" ON ("res2_g0"."g0" = "res2_count_token_b"."g0")) ,
                res0 AS
   (SELECT 0::int2 AS rstype,
           jsonb_build_array(count(match_list.*))

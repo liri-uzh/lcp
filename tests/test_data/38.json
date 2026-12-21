@@ -1,0 +1,137 @@
+{
+  "query": [
+    {
+      "unit": {
+        "layer": "Meeting",
+        "label": "m",
+        "constraints": [
+          {
+            "comparison": {
+              "left": {
+                "reference": "year"
+              },
+              "comparator": ">=",
+              "right": {
+                "math": "2015"
+              }
+            }
+          },
+          {
+            "comparison": {
+              "left": {
+                "reference": "year"
+              },
+              "comparator": "<=",
+              "right": {
+                "math": "2025"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "unit": {
+        "layer": "Sentence",
+        "partOf": [
+          {
+            "partOfStream": "m"
+          }
+        ],
+        "label": "s"
+      }
+    },
+    {
+      "unit": {
+        "layer": "Word",
+        "partOf": [
+          {
+            "partOfStream": "s"
+          }
+        ],
+        "label": "t",
+        "constraints": [
+          {
+            "comparison": {
+              "left": {
+                "reference": "lemma"
+              },
+              "comparator": "=",
+              "right": {
+                "string": "Schweiz"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "results": [
+    {
+      "label": "matches",
+      "resultsPlain": {
+        "context": [
+          "s"
+        ],
+        "entities": [
+          "t"
+        ]
+      }
+    },
+    {
+      "label": "stats",
+      "resultsAnalysis": {
+        "attributes": [
+          {
+            "attribute": "m.year"
+          }
+        ],
+        "functions": [
+          {
+            "functionName": "count",
+            "arguments": [
+              {
+                "entity": "t"
+              }
+            ]
+          },
+          {
+            "functionName": "count",
+            "arguments": [
+              {
+                "layer": "Word"
+              }
+            ]
+          },
+          {
+            "math": {
+              "operation": {
+                "left": {
+                  "function": {
+                    "functionName": "count",
+                    "arguments": [
+                      {
+                        "entity": "t"
+                      }
+                    ]
+                  }
+                },
+                "operator": "/",
+                "right": {
+                  "function": {
+                    "functionName": "count",
+                    "arguments": [
+                      {
+                        "layer": "Word"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

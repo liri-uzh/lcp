@@ -1,0 +1,959 @@
+{
+    "schema": "openparl_v5_0538f19753ba4303873463b0d6b3dace_1",
+    "schema_path": "openparl_v5_0538f19753ba4303873463b0d6b3dace_1",
+    "token": "Word",
+    "segment": "Sentence",
+    "document": "Meeting",
+    "batch": "word8",
+    "meta": {
+        "url": "",
+        "date": "June 17, 2026",
+        "name": "OpenParl v5",
+        "source": {
+            "en": ""
+        },
+        "authors": "LiRI - OpenParl",
+        "license": "",
+        "version": 1,
+        "dataType": {
+            "en": ""
+        },
+        "language": "de",
+        "revision": 5,
+        "swissubase": {
+            "licence": null,
+            "keywords": "",
+            "projectId": "",
+            "requestDoi": false,
+            "versionNote": "",
+            "datasetTitle": {
+                "de": "",
+                "en": "",
+                "fr": "",
+                "it": ""
+            },
+            "resourceType": 1,
+            "apiAccessToken": null,
+            "datasetLanguage": "en",
+            "datasetDescription": "",
+            "resourceDescription": "",
+            "documentationRemarks": "",
+            "validationInformation": ""
+        },
+        "institution": {
+            "en": ""
+        },
+        "userLicense": {
+            "en": ""
+        },
+        "sample_query": {
+            "en": ""
+        },
+        "corpusDescription": "Transcripts from the Swiss parliaments curated by the OpenParl project. Contains German and French text."
+    },
+    "layer": {
+        "Mwu": {
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "form": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "upos": {
+                    "type": "categorical",
+                    "values": [],
+                    "nullable": true
+                },
+                "xpos": {
+                    "type": "categorical",
+                    "values": [],
+                    "nullable": true
+                },
+                "feats": {
+                    "keys": {},
+                    "type": "dict",
+                    "nullable": false
+                },
+                "lemma": {
+                    "type": "categorical",
+                    "values": [],
+                    "nullable": true
+                },
+                "spaceAfter": {
+                    "type": "categorical",
+                    "values": [
+                        "0"
+                    ],
+                    "nullable": true
+                }
+            }
+        },
+        "Body": {
+            "contains": "Meeting",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "lang": {
+                    "type": "categorical",
+                    "values": [
+                        "DE",
+                        "FR"
+                    ],
+                    "nullable": true
+                },
+                "name": {
+                    "type": "categorical",
+                    "values": [
+                        "Thurgau",
+                        "Bern",
+                        "St. Gallen",
+                        "Schweiz",
+                        "Glarus",
+                        "Basel-Stadt",
+                        "Zürich",
+                        "Jura",
+                        "Appenzell Innerrhoden"
+                    ],
+                    "nullable": false
+                },
+                "type": {
+                    "type": "categorical",
+                    "values": [
+                        "canton",
+                        "city",
+                        "country"
+                    ],
+                    "nullable": false
+                },
+                "api_id": {
+                    "type": "number",
+                    "nullable": false
+                },
+                "indexed": {
+                    "type": "number",
+                    "nullable": false
+                },
+                "body_key": {
+                    "type": "categorical",
+                    "values": [
+                        "TG",
+                        "351",
+                        "SG",
+                        "CHE",
+                        "BE",
+                        "GL",
+                        "BS",
+                        "ZH",
+                        "JU",
+                        "AI"
+                    ],
+                    "nullable": false
+                },
+                "position": {
+                    "type": "number",
+                    "nullable": false
+                },
+                "languages": {
+                    "type": "categorical",
+                    "values": [
+                        "DE",
+                        "DE,FR",
+                        "FR"
+                    ],
+                    "nullable": true
+                },
+                "type_name": {
+                    "type": "categorical",
+                    "values": [
+                        "Kanton",
+                        "Stadt",
+                        "Staat"
+                    ],
+                    "nullable": false
+                },
+                "canton_key": {
+                    "type": "categorical",
+                    "values": [
+                        "TG",
+                        "BE",
+                        "SG",
+                        "GL",
+                        "BS",
+                        "ZH",
+                        "JU",
+                        "AI"
+                    ],
+                    "nullable": true
+                },
+                "population": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": false
+                },
+                "country_key": {
+                    "type": "categorical",
+                    "values": [
+                        "CHE"
+                    ],
+                    "nullable": false
+                },
+                "wikidata_id": {
+                    "type": "categorical",
+                    "values": [
+                        "Q12713",
+                        "Q70",
+                        "Q12746",
+                        "Q39",
+                        "Q11911",
+                        "Q11922",
+                        "Q12172",
+                        "Q11943",
+                        "Q12755",
+                        "Q12094"
+                    ],
+                    "nullable": false
+                },
+                "canton_id_bfs": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": true
+                },
+                "executive_name": {
+                    "type": "categorical",
+                    "values": [
+                        "Regierungsrat des Kantons Thurgau",
+                        "Gemeinderat Bern",
+                        "Regierung des Kantons St. Gallen",
+                        "Regierungsrat des Kantons Bern",
+                        "Regierungsrat des Kantons Glarus",
+                        "Regierungsrat des Kantons Basel-Stadt",
+                        "Regierungsrat des Kantons Zürich",
+                        "Gouvernement jurassien",
+                        "Standeskommission Appenzell Innerrhoden"
+                    ],
+                    "nullable": true
+                },
+                "flag_image_url": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "has_parliament": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": false
+                },
+                "canton_table_id": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": true
+                },
+                "executive_seats": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": true
+                },
+                "legislative_name": {
+                    "type": "categorical",
+                    "values": [
+                        "Grosser Rat des Kantons Thurgau",
+                        "Stadtrat Bern",
+                        "Kantonsrat St. Gallen ",
+                        "Grosser Rat des Kantons Bern",
+                        "Landrat des Kantons Glarus",
+                        "Grosser Rat des Kantons Basel-Stadt",
+                        "Kantonsrat Zürich",
+                        "Parlement jurassien",
+                        "Grosser Rat des Kantons Appenzell Innerrhoden"
+                    ],
+                    "nullable": true
+                },
+                "consultations_url": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "legislative_seats": {
+                    "type": "number",
+                    "subtype": "float",
+                    "nullable": true
+                },
+                "flag_image_oparl_url": {
+                    "type": "categorical",
+                    "values": [
+                        "https://files.openparldata.ch/images/flags/original/269.svg",
+                        "https://files.openparldata.ch/images/flags/original/353.svg",
+                        "https://files.openparldata.ch/images/flags/original/265.svg",
+                        "https://files.openparldata.ch/images/flags/original/42.svg",
+                        "https://files.openparldata.ch/images/flags/original/253.svg",
+                        "https://files.openparldata.ch/images/flags/original/258.svg",
+                        "https://files.openparldata.ch/images/flags/original/255.svg",
+                        "https://files.openparldata.ch/images/flags/original/275.svg",
+                        "https://files.openparldata.ch/images/flags/original/260.svg",
+                        "https://files.openparldata.ch/images/flags/original/251.svg"
+                    ],
+                    "nullable": false
+                },
+                "executive_wikidata_id": {
+                    "type": "categorical",
+                    "values": [
+                        "Q687179",
+                        "Q2993931",
+                        "Q2171843"
+                    ],
+                    "nullable": true
+                },
+                "legislative_wikidata_id": {
+                    "type": "categorical",
+                    "values": [
+                        "Q1547525",
+                        "Q2082614",
+                        "Q664547",
+                        "Q1147334",
+                        "Q670958",
+                        "Q2110002",
+                        "Q2391710",
+                        "Q1547522"
+                    ],
+                    "nullable": true
+                }
+            }
+        },
+        "Word": {
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "form": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "upos": {
+                    "type": "categorical",
+                    "values": [
+                        "DET",
+                        "NOUN",
+                        "CCONJ",
+                        "ADP",
+                        "AUX",
+                        "PRON",
+                        "VERB",
+                        "PUNCT",
+                        "PROPN",
+                        "NUM",
+                        "ADJ",
+                        "ADV",
+                        "PART",
+                        "SCONJ",
+                        "X",
+                        "INTJ",
+                        "SYM"
+                    ],
+                    "nullable": false
+                },
+                "xpos": {
+                    "type": "categorical",
+                    "values": [
+                        "ART",
+                        "NN",
+                        "KON",
+                        "PDS",
+                        "APPR",
+                        "VAFIN",
+                        "PIS",
+                        "VVIZU",
+                        "$.",
+                        "$(",
+                        "VVFIN",
+                        "CARD",
+                        "ADJD",
+                        "ADJA",
+                        "PPER",
+                        "$,",
+                        "ADV",
+                        "PTKZU",
+                        "VVINF",
+                        "NE",
+                        "KOKOM",
+                        "VVPP",
+                        "PWAV",
+                        "PIAT",
+                        "PRELS",
+                        "PRF",
+                        "PAV",
+                        "KOUS",
+                        "VMFIN",
+                        "VAINF",
+                        "VAPP",
+                        "PPOSAT",
+                        "PTKNEG",
+                        "PWAT",
+                        "KOUI",
+                        "PDAT",
+                        "PTKVZ",
+                        "PTKA",
+                        "PWS",
+                        "TRUNC",
+                        "VVIMP",
+                        "VMINF",
+                        "PRELAT",
+                        "APPO",
+                        "XY",
+                        "APZR",
+                        "FM",
+                        "PTKANT",
+                        "ITJ",
+                        "APPRART",
+                        "PPOSS",
+                        "<PAD>"
+                    ],
+                    "nullable": true
+                },
+                "feats": {
+                    "keys": {
+                        "Abbr": {
+                            "type": "text"
+                        },
+                        "Case": {
+                            "type": "text"
+                        },
+                        "Emph": {
+                            "type": "text"
+                        },
+                        "Mood": {
+                            "type": "text"
+                        },
+                        "Poss": {
+                            "type": "text"
+                        },
+                        "Typo": {
+                            "type": "text"
+                        },
+                        "Tense": {
+                            "type": "text"
+                        },
+                        "Voice": {
+                            "type": "text"
+                        },
+                        "Degree": {
+                            "type": "text"
+                        },
+                        "ExtPos": {
+                            "type": "text"
+                        },
+                        "Gender": {
+                            "type": "text"
+                        },
+                        "Number": {
+                            "type": "text"
+                        },
+                        "Person": {
+                            "type": "number"
+                        },
+                        "Polite": {
+                            "type": "text"
+                        },
+                        "Reflex": {
+                            "type": "text"
+                        },
+                        "Foreign": {
+                            "type": "text"
+                        },
+                        "NumType": {
+                            "type": "text"
+                        },
+                        "Definite": {
+                            "type": "text"
+                        },
+                        "Polarity": {
+                            "type": "text"
+                        },
+                        "PronType": {
+                            "type": "text"
+                        },
+                        "VerbForm": {
+                            "type": "text"
+                        },
+                        "Gender[psor]": {
+                            "type": "text"
+                        },
+                        "Number[psor]": {
+                            "type": "text"
+                        },
+                        "Person[psor]": {
+                            "type": "number"
+                        }
+                    },
+                    "type": "dict",
+                    "nullable": false
+                },
+                "lemma": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "form_low": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "lemma_low": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "spaceAfter": {
+                    "type": "categorical",
+                    "values": [
+                        "0"
+                    ],
+                    "nullable": true
+                }
+            }
+        },
+        "Speech": {
+            "contains": "Sentence",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "id": {
+                    "type": "text",
+                    "nullable": false
+                },
+                "url": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "lang": {
+                    "type": "categorical",
+                    "values": [
+                        "de",
+                        "fr"
+                    ],
+                    "nullable": false
+                },
+                "affair": {
+                    "ref": "affair"
+                },
+                "person": {
+                    "ref": "person"
+                },
+                "date_end": {
+                    "type": "text",
+                    "nullable": true
+                },
+                "date_start": {
+                    "type": "text",
+                    "nullable": false
+                }
+            }
+        },
+        "Meeting": {
+            "contains": "Speech",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {
+                "year": {
+                    "type": "categorical",
+                    "values": [
+                        "2023",
+                        "2021",
+                        "2019",
+                        "2017",
+                        "2016",
+                        "2008",
+                        "2018",
+                        "2015",
+                        "2013",
+                        "2026",
+                        "2012",
+                        "2024",
+                        "2011",
+                        "2022",
+                        "2010",
+                        "2020",
+                        "2009",
+                        "2014",
+                        "2025",
+                        "2000",
+                        "2004",
+                        "2003",
+                        "2001",
+                        "2002",
+                        "2006",
+                        "2007",
+                        "2005",
+                        "1999"
+                    ],
+                    "nullable": true
+                },
+                "external_id": {
+                    "type": "text",
+                    "nullable": false
+                }
+            }
+        },
+        "Sentence": {
+            "contains": "Word",
+            "anchoring": {
+                "time": false,
+                "stream": true,
+                "location": false
+            },
+            "layerType": "unit",
+            "attributes": {}
+        }
+    },
+    "project": "0538f197-53ba-4303-8734-63b0d6b3dace",
+    "projects": [
+        "0538f197-53ba-4303-8734-63b0d6b3dace"
+    ],
+    "firstClass": {
+        "token": "Word",
+        "segment": "Sentence",
+        "document": "Meeting"
+    },
+    "schema_name": "bfe56a53-e990-46a2-8e04-7f7edf4883b6",
+    "globalAttributes": {
+        "affair": {
+            "keys": {
+                "title": {
+                    "type": "text"
+                },
+                "api_id": {
+                    "type": "number"
+                },
+                "number": {
+                    "type": "text"
+                },
+                "body_id": {
+                    "type": "number"
+                },
+                "body_key": {
+                    "type": "text"
+                },
+                "end_date": {
+                    "type": "text"
+                },
+                "type_name": {
+                    "type": "text"
+                },
+                "begin_date": {
+                    "type": "text"
+                },
+                "created_at": {
+                    "type": "number"
+                },
+                "state_name": {
+                    "type": "text"
+                },
+                "title_long": {
+                    "type": "text"
+                },
+                "updated_at": {
+                    "type": "number"
+                },
+                "external_id": {
+                    "type": "text"
+                },
+                "url_external": {
+                    "type": "text"
+                },
+                "type_harmonized": {
+                    "type": "text"
+                },
+                "type_external_id": {
+                    "type": "text"
+                },
+                "state_external_id": {
+                    "type": "number"
+                },
+                "type_harmonized_id": {
+                    "type": "number"
+                },
+                "external_alternative_id": {
+                    "type": "text"
+                },
+                "type_harmonized_wikidata_id": {
+                    "type": "text"
+                }
+            },
+            "type": "dict"
+        },
+        "person": {
+            "keys": {
+                "city": {
+                    "type": "text"
+                },
+                "email": {
+                    "type": "text"
+                },
+                "party": {
+                    "type": "text"
+                },
+                "phone": {
+                    "type": "text"
+                },
+                "title": {
+                    "type": "text"
+                },
+                "active": {
+                    "type": "text"
+                },
+                "api_id": {
+                    "type": "number"
+                },
+                "gender": {
+                    "type": "text"
+                },
+                "street": {
+                    "type": "text"
+                },
+                "body_id": {
+                    "type": "number"
+                },
+                "birthday": {
+                    "type": "text"
+                },
+                "body_key": {
+                    "type": "text"
+                },
+                "deathday": {
+                    "type": "text"
+                },
+                "fullname": {
+                    "type": "text"
+                },
+                "language": {
+                    "type": "text"
+                },
+                "lastname": {
+                    "type": "text"
+                },
+                "firstname": {
+                    "type": "text"
+                },
+                "created_at": {
+                    "type": "number"
+                },
+                "occupation": {
+                    "type": "text"
+                },
+                "updated_at": {
+                    "type": "number"
+                },
+                "external_id": {
+                    "type": "text"
+                },
+                "postal_code": {
+                    "type": "number"
+                },
+                "wikidata_id": {
+                    "type": "text"
+                },
+                "marital_status": {
+                    "type": "text"
+                },
+                "birthday_format": {
+                    "type": "text"
+                },
+                "function_latest": {
+                    "type": "text"
+                },
+                "image_url_oparl": {
+                    "type": "text"
+                },
+                "parliament_seat": {
+                    "type": "number"
+                },
+                "party_harmonized": {
+                    "type": "text"
+                },
+                "website_personal": {
+                    "type": "text"
+                },
+                "parliament_sector": {
+                    "type": "text"
+                },
+                "party_external_id": {
+                    "type": "text"
+                },
+                "electoral_district": {
+                    "type": "text"
+                },
+                "image_url_external": {
+                    "type": "text"
+                },
+                "updated_external_at": {
+                    "type": "number"
+                },
+                "website_parliament_url": {
+                    "type": "text"
+                },
+                "external_alternative_id": {
+                    "type": "text"
+                },
+                "parliamentary_group_name": {
+                    "type": "text"
+                },
+                "party_harmonized_wikidata_id": {
+                    "type": "text"
+                },
+                "parliamentary_group_external_id": {
+                    "type": "text"
+                }
+            },
+            "type": "dict"
+        }
+    },
+    "mapping": {
+        "layer": {
+            "Mwu": {
+                "relation": "mwu",
+                "attributes": {
+                    "form": {
+                        "key": "form",
+                        "name": "mwu_form",
+                        "type": "relation"
+                    },
+                    "feats": {
+                        "name": "mwu_feats",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Body": {
+                "relation": "body",
+                "attributes": {
+                    "flag_image_url": {
+                        "key": "flag_image_url",
+                        "name": "body_flag_image_url",
+                        "type": "relation"
+                    },
+                    "consultations_url": {
+                        "key": "consultations_url",
+                        "name": "body_consultations_url",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Word": {
+                "batches": 10,
+                "relation": "word<batch>",
+                "attributes": {
+                    "form": {
+                        "key": "form",
+                        "name": "word_form",
+                        "type": "relation"
+                    },
+                    "feats": {
+                        "name": "word_feats",
+                        "type": "relation"
+                    },
+                    "lemma": {
+                        "key": "lemma",
+                        "name": "word_lemma",
+                        "type": "relation"
+                    },
+                    "form_low": {
+                        "key": "form_low",
+                        "name": "word_form_low",
+                        "type": "relation"
+                    },
+                    "lemma_low": {
+                        "key": "lemma_low",
+                        "name": "word_lemma_low",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Speech": {
+                "relation": "speech",
+                "attributes": {
+                    "id": {
+                        "key": "id",
+                        "name": "speech_id",
+                        "type": "relation"
+                    },
+                    "url": {
+                        "key": "url",
+                        "name": "speech_url",
+                        "type": "relation"
+                    },
+                    "affair": {
+                        "key": "affair",
+                        "name": "global_attribute_affair",
+                        "type": "relation"
+                    },
+                    "person": {
+                        "key": "person",
+                        "name": "global_attribute_person",
+                        "type": "relation"
+                    },
+                    "date_end": {
+                        "key": "date_end",
+                        "name": "speech_date_end",
+                        "type": "relation"
+                    },
+                    "date_start": {
+                        "key": "date_start",
+                        "name": "speech_date_start",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Meeting": {
+                "relation": "meeting",
+                "attributes": {
+                    "external_id": {
+                        "key": "external_id",
+                        "name": "meeting_external_id",
+                        "type": "relation"
+                    }
+                }
+            },
+            "Sentence": {
+                "prepared": {
+                    "relation": "prepared_Sentence",
+                    "columnHeaders": [
+                        "feats",
+                        "form",
+                        "form_low",
+                        "lemma",
+                        "lemma_low",
+                        "spaceAfter",
+                        "upos",
+                        "xpos"
+                    ]
+                },
+                "relation": "sentence<batch>"
+            }
+        },
+        "hasFTS": true,
+        "FTSvectorCols": {
+            "1": "form",
+            "2": "lemma",
+            "3": "upos",
+            "4": "xpos",
+            "5": "form_low",
+            "6": "lemma_low",
+            "7": "feats",
+            "8": "spaceAfter"
+        }
+    }
+}

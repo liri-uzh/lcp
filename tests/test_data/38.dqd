@@ -1,0 +1,24 @@
+# Count number of "Schweiz" per year between 2015 and 2025, over number of all tokens per year
+
+Meeting m
+    year >= 2015
+    year <= 2025
+
+Sentence@m s
+
+Word@s t
+    lemma = "Schweiz"
+
+matches => plain
+    context
+        s
+    entities
+        t
+
+stats => analysis
+    attributes
+        m.year
+    functions
+        count(t)
+        count(Word)
+        count(t) / count(Word)

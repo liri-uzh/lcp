@@ -51,7 +51,7 @@ ANCHORINGS = ("stream", "time", "location")
 ANALYSIS_FUNCTIONS: dict[str, tuple[list[str], str]] = {
     "frequency": ([], "aggregate"),
     "count": (["entity|attribute|layer", "partOf*"], "aggregate"),
-    "total": (["entity"], "aggregate"),
+    "total": (["layer"], "aggregate"),
     "min": (["math|attribute"], "min"),
     "max": (["math|attribute"], "max"),
     "avg": (["math|attribute"], "average"),
@@ -66,7 +66,8 @@ class AnalysisFunction:
     A class representing what's needed for an analysis function CTE
     """
 
-    def __init__(self, r: "ResultsMaker", f: dict[str, Any], groups: list[SQLRef]):
+    def __init__(self, i: int, r: "ResultsMaker", f: dict[str, Any], groups: list[SQLRef], parent: "AnalysisFunction | None" = None):
+        self.i = i
         self.r = r.r
         self.f = f
         self.type: str = "aggregate"
@@ -77,6 +78,8 @@ class AnalysisFunction:
         self.tables: dict[str, int] = {}
         self.wheres: dict[str, int] = {}
         self.select: str = ""
+        self.nested_fns: list[AnalysisFunction] = []
+        self.parent: AnalysisFunction | None = parent
 
         name: list[str] = []
         if "functionName" in f:
@@ -97,7 +100,8 @@ class AnalysisFunction:
             str_args: list[str] = []
             for na, a in enumerate(f["arguments"]):
                 allowed_types = arg_types[na].split("|")
-                type_error = f"The function {fn} does not accept an argument of type {a.__class__} ('{a}') as its {na+1} argument"
+                atype = next(x for x in a) if isinstance(a, dict) else a.__class__
+                type_error = f"The function {fn} does not accept an argument of type {atype} ('{a}') as its {na+1} argument"
                 if isinstance(a, (str, int, float)):
                     assert "math" in allowed_types, AssertionError(type_error)
                     str_args.append(str(a))
@@ -122,14 +126,16 @@ class AnalysisFunction:
                         str_args.append("DISTINCT {" + eref.alias + "}")
                         self.groups = [*groups]
                     elif fn == "total":
-                        # TOTAL OF ENTITY: DON'T GROUP BY ANY OF THIS ENTITY'S ATTRIBUTES
-                        #   SELECT count(DISTINCT x) FROM match_list GROUP BY (a0)
-                        assert any(elab == g.entity for g in groups), AssertionError(
-                            "Can only apply total to an entity that appears in attributes"
-                        )
-                        eref = self.refer("layer", elab, elay, pointer=True)
-                        str_args.append("DISTINCT {" + eref.alias + "}")
-                        self.groups = [g for g in groups if g.entity != elab]
+                        raise AssertionError("Cannot apply total on an entity")
+                        # OBSOLETE: REVISED THE MEANING OF TOTAL
+                        # # TOTAL OF ENTITY: DON'T GROUP BY ANY OF THIS ENTITY'S ATTRIBUTES
+                        # #   SELECT count(DISTINCT x) FROM match_list GROUP BY (a0)
+                        # assert any(elab == g.entity for g in groups), AssertionError(
+                        #     "Can only apply total to an entity that appears in attributes"
+                        # )
+                        # eref = self.refer("layer", elab, elay, pointer=True)
+                        # str_args.append("DISTINCT {" + eref.alias + "}")
+                        # self.groups = [g for g in groups if g.entity != elab]
                 elif "attribute" in a:
                     # ANY FUNCTION ON AN ATTRIBUTE KEEPS ALL GROUPS
                     #   SELECT fn(DISTINCT ent.att) FROM match_list GROUP BY (a0, a1, a2)
@@ -145,59 +151,74 @@ class AnalysisFunction:
                 elif "layer" in a:
                     # COUNT OF LAYER ENTITIES: NO GROUPS AT ALL
                     #   SELECT count(*) FROM schema.token1 [ CROSS JOIN (SELECT range_agg(DISTINCT po_anchor) AS anchor FROM match_list) m ]
-                    # self.groups = []
-                    assert fn == "count", AssertionError(
-                        "A layer can only be referenced form within the count function"
+                    self.groups = []
+                    assert fn in ("count", "total"), AssertionError(
+                        "A layer can only be referenced form within the 'count' or the 'total' function"
                     )
+                    self.force_own_cte = True
+                    self.r.is_simple_stats = False
+                    elay = a["layer"]
                     part_of: list[dict[str, str]] | None = (
                         None
                         if na + 1 >= len(f["arguments"])
                         else f["arguments"][na + 1]["partOf"]
                     )
-                    elay = a["layer"]
-                    self.groups = [
-                        g
-                        for g in groups
-                        if self.r.label_layer.get(g.entity) or ("", "")[0] != elay
-                    ]
-                    self.force_own_cte = True
-                    self.r.is_simple_stats = False
-                    # new join: create a unique label for it
-                    elab = self.r.unique_label(
-                        elay[0].lower(), elay, references=self.r.label_layer
-                    )
+                    part_of_lab = next(f"_{v}" for v in part_of[0].values()) if part_of else ""
+                    elab = elay.lower() + part_of_lab
                     name.append(elab)
                     eref = self.r.sql.layer(elab, elay, pointer=True)
                     for t, conds in eref.joins.items():
                         self.tables[t] = 1
                         if conds:
                             self.wheres[" AND ".join(conds)] = 1
-                    str_args.append("*")
+                    str_args.append(sql_str("{}", eref.alias))
+                    if fn == "total":
+                        # No grouping, no part of
+                        continue
+                    for g in groups:
+                        glay = (self.r.label_layer.get(g.entity) or ("", ""))[0]
+                        if not glay:
+                            continue
+                        if not _layer_contains(r.config, glay, elay):
+                            continue
+                        gref = self.r.sql.layer(g.entity, glay, pointer=True)
+                        gtable = next(t for t in gref.joins)
+                        self.tables[gtable] = 1
+                        if elay == r.token and glay == r.segment:
+                            eseg = self.r.sql.layer(elab, r.segment, pointer=True)
+                            gseg = self.r.sql.layer(g.entity, r.segment, pointer=True)
+                            self.wheres[f"{eseg} = {gseg}"] = 1
+                        else:
+                            conf_lay = cast(dict[str,dict], r.config["layer"])
+                            eancs = conf_lay[elay].get("anchoring") or {"stream": True}
+                            gancs = conf_lay[glay].get("anchoring") or {"stream": True}
+                            anc = next(a for a in ("time", "stream", "location") if eancs[a] and gancs[a])
+                            eanc = self.r.sql.anchor(elab, elay, anc)
+                            ganc = self.r.sql.anchor(g.entity, glay, anc)
+                            self.wheres[f"{ganc} && {eanc}"] = 1
+                        self.groups.append(g)
                     if part_of is not None:
                         po: dict[str, str] = part_of[0]
                         anc = next(k for k in po).removeprefix("partOf").lower()
                         eanc = self.r.sql.anchor(elab, elay, anc)
                         polab = next(v for v in po.values())
                         polay = (self.r.label_layer.get(polab) or ("", ""))[0]
+                        poref = self.r.sql.layer(polab, polay, pointer=True)
+                        self.tables[next(j for j in poref.joins)] = 1
+                        self.wheres[f"{poref} IN (SELECT DISTINCT {poref.alias} FROM fixed_parts)"] = 1
                         poanc = self.refer("anchor", polab, polay, anc)
-                        # potable = sql_str(
-                        #     "(SELECT range_agg(DISTINCT {}) AS anchor FROM match_list) m",
-                        #     poanc.alias,
-                        # )
-                        # self.tables[potable] = 1
-                        # cond = f"{eanc.ref} && m.anchor"
-                        cond = eanc.ref + " && {" + poanc.alias + "}"
+                        cond = poanc.ref + " && " + eanc.ref
                         self.wheres[cond] = 1
                         # Break here to prevent processing partOf separately
                         break
                 else:
                     # THE FUNCTION ARGUMENT IS COMPLEX: HOPE THAT RECURSION TAKES CARE OF IT
-                    embedded_function = AnalysisFunction(r, a, groups)
+                    embedded_function = AnalysisFunction(self.i, r, a, groups, parent=self)
                     self.extend_group(embedded_function.groups)
                     self.anaphors += embedded_function.anaphors
                     str_args.append(embedded_function.select)
                     name.append(embedded_function.name)
-            self.select = fn + "(" + ",".join(str_args) + ")"
+            self.select = ("count" if fn == "total" else fn) + "(" + ",".join(str_args) + ")"
             if fn == "frequency":  # special case
                 self.select = "count(*)"
                 self.groups = [*groups]
@@ -208,16 +229,37 @@ class AnalysisFunction:
                 # TODO: REVISE CTE LOGIC
                 # MATH OPERATION count(t) / total(t) NEEDS TWO DIFFERENT CTEs!
                 op = f["math"]["operation"]
-                left_fn = AnalysisFunction(r, op["left"], groups)
-                right_fn = AnalysisFunction(r, op["left"], groups)
-                self.select = f"{left_fn.select} {op['operator']} {right_fn.select}"
+                left = op["left"].get("function", op["left"])
+                right = op["right"].get("function", op["right"])
+                left_fn = AnalysisFunction(self.i, r, left, groups, parent=self)
+                right_fn = AnalysisFunction(self.i, r, right, groups, parent=self)
+                left_fn_cte = f"res{i}_{left_fn.name}"
+                right_fn_cte = f"res{i}_{right_fn.name}"
+                self.nested_fns += [left_fn, right_fn]
+                left_fn_select = left_fn.select
+                right_fn_select = right_fn.select
+                if left_fn.force_own_cte:
+                    left_fn_select = sql_str("{}.{}", left_fn_cte, "v0")
+                    if left_fn.groups:
+                        left_fn_select = f"MIN({left_fn_select})"
+                if right_fn.force_own_cte:
+                    right_fn_select = sql_str("{}.{}", right_fn_cte, "v0")
+                    if right_fn.groups:
+                        right_fn_select = f"MIN({right_fn_select})"
+                self.select = f"1.0 * {left_fn_select} {op['operator']} {right_fn_select}"
                 self.anaphors += left_fn.anaphors
                 self.anaphors += right_fn.anaphors
                 self.extend_group([*left_fn.groups, *right_fn.groups])
-                self.tables.update(left_fn.tables)
-                self.tables.update(right_fn.tables)
-                self.wheres.update(left_fn.wheres)
-                self.wheres.update(right_fn.wheres)
+                if left_fn.force_own_cte:
+                    self.tables[left_fn_cte] = 1
+                else:
+                    self.tables.update(left_fn.tables)
+                    self.wheres.update(left_fn.wheres)
+                if right_fn.force_own_cte:
+                    self.tables[right_fn_cte] = 1
+                else:
+                    self.tables.update(right_fn.tables)
+                    self.wheres.update(right_fn.wheres)
                 name.append(f"{left_fn.name}_{op['operator']}_{right_fn.name}")
         else:
             raise AssertionError(f"Invalid function to analysis ({f})")
@@ -402,53 +444,6 @@ class ResultsMaker:
         cst_args,
         cst_kwargs,
     ) -> None:
-        """WITH "t2 lemma" AS (
-            SELECT lemma_id, lemma
-            FROM "bnc_1"."lemma"
-            WHERE lemma = 'true'
-        ),
-        "t3 form" AS (
-            SELECT form_id, form
-            FROM "bnc_1"."form"
-            WHERE form ~* '^f'
-        ),
-        ngram AS (
-            SELECT
-                t.segment_id AS t1_segment_id,
-                t.form_id AS t1_form_id,
-                t.xpos2 AS t1_xpos2,
-                LEAD(t.form_id, 1) OVER (ORDER BY t.token_id) AS t2_form_id,
-                LEAD(t.xpos2, 1) OVER (ORDER BY t.token_id) AS t2_xpos2,
-                LEAD(t.lemma_id, 1) OVER (ORDER BY t.token_id) AS t2_lemma_id,
-                LEAD(t.form_id, 2) OVER (ORDER BY t.token_id) AS t3_form_id,
-                LEAD(t.xpos2, 2) OVER (ORDER BY t.token_id) AS t3_xpos2
-            FROM "bnc_1"."token4" t
-            CROSS JOIN "bnc_1"."fts_vector4" "vec"
-            WHERE "vec"."vector" @@ E'7ART <1> (7ADJ & 2true) <1> (7SUBST & 1f:*)'
-            AND "vec"."segment_id" = "t"."segment_id"
-        )
-        SELECT
-            t1_form.form,
-            t2_form.form,
-            "t3 form".form,
-            count(*)
-        FROM ngram ng
-        CROSS JOIN "bnc_1"."form" t1_form
-        CROSS JOIN "bnc_1"."form" t2_form
-        CROSS JOIN "t2 lemma"
-        CROSS JOIN "t3 form"
-        CROSS JOIN "bnc_1"."segment4" "s"
-        CROSS JOIN "bnc_1"."document" "d"
-        WHERE t1_form.form_id = ng.t1_form_id
-          AND t2_form.form_id = ng.t2_form_id
-          AND "t2 lemma"."lemma_id" = ng.t2_lemma_id
-          AND "t3 form"."form_id" = ng.t3_form_id
-          AND "s"."segment_id" = ng.t1_segment_id
-          AND "d"."char_range" && "s"."char_range" AND "d"."meta"->>'classCode' ~* '^S'
-          AND ng.t1_xpos2 = 'ART'
-          AND ng.t2_xpos2 = 'ADJ'
-          AND ng.t3_xpos2 = 'SUBST'
-        GROUP BY (t1_form.form, t2_form.form, "t3 form".form);"""
         sql_corpus = cast(SQLCorpus, self.r._sql_corpus)
         query = self.query_json["query"]
         sequence = next(x for x in query if "sequence" in x)["sequence"]
@@ -1280,10 +1275,17 @@ class ResultsMaker:
         groups_alias_to_code: dict[str, str] = {
             g.alias: f"g{n}" for n, g in enumerate(groups)
         }
+        ungrouped_funcs: dict[str, list[AnalysisFunction]] = {}
         funcs_by_groups: dict[str, list[AnalysisFunction]] = {}
+        f_names = []
         for f in funcs:
+            f_names.append(f.name)
+            for subf in f.nested_fns:
+                if not subf.force_own_cte:
+                    continue
+                ungrouped_funcs[subf.name] = [subf]
             if f.force_own_cte:
-                funcs_by_groups[f.name] = [f]
+                ungrouped_funcs[f.name] = [f]
                 continue
             fgs_key = "_".join(
                 f"g{n}"
@@ -1291,21 +1293,32 @@ class ResultsMaker:
                 if any(g.alias == g2.alias for g2 in f.groups)
             )
             funcs_by_groups[fgs_key] = [*funcs_by_groups.get(fgs_key, []), f]
-        main_fn_selects: list[str] = []
+        main_fn_selects: list[tuple[str,str]] = []
         ctes: list[str] = []
-        for gg, fs in funcs_by_groups.items():
+        for gg, fs in {**ungrouped_funcs, **funcs_by_groups}.items():
             cte = f"res{i}_{gg} AS ("
             fgs = fs[0].groups
+            own_from = not fgs or len(fs) == 1 and fs[0].force_own_cte
             select_groups = [
-                sql_str(
-                    "{}.{} AS {}", from_table, g.alias, groups_alias_to_code[g.alias]
+                g.ref + sql_str(" AS {}", groups_alias_to_code[g.alias])
+                if own_from
+                else sql_str(
+                    "{}.{} AS {}",
+                    from_table,
+                    g.alias,
+                    groups_alias_to_code[g.alias]
                 )
                 for g in fgs
             ]
             select_funcs = [f"{f.select} AS v{n}" for n, f in enumerate(fs)]
-            main_fn_selects += [f"res{i}_{gg}.v{n}" for n, _ in enumerate(fs)]
+            # Add selects to main only if f is in funcs (i.e. not just nested)
+            main_fn_selects += [
+                (f.name, f"res{i}_{gg}.v{n}")
+                for n, f in enumerate(fs)
+                if f.name in f_names
+            ]
             cte += f"\n    SELECT {', '.join([*select_groups, *select_funcs])}"
-            if fgs:
+            if not own_from:
                 cte += sql_str("\nFROM {}", from_table)
             joins: dict[str, int] = {}
             wheres: dict[str, int] = {}
@@ -1313,7 +1326,7 @@ class ResultsMaker:
                 joins.update(f.tables)
                 wheres.update({w.strip(): 1 for w in f.wheres if w.strip()})
             if joins:
-                if not fgs:
+                if own_from:
                     first_j = next(j for j in joins)
                     joins.pop(first_j)
                     cte += "\nFROM " + first_j
@@ -1324,10 +1337,37 @@ class ResultsMaker:
                 cte += sql_str("\nFROM {}", from_table)
             if wheres:
                 cte += "\nWHERE " + " AND ".join(wheres)
-            if gg:
-                groups_str = ", ".join(
-                    sql_str("{}.{}", from_table, g.alias) for g in fgs
-                )
+            groups_str = ", ".join(
+                g.ref if own_from else sql_str("{}.{}", from_table, g.alias) for g in fgs
+            )
+            if groups_str:
+                fg_aliases = {fg.alias for fg in fgs}
+                # Handle any nested function
+                for f in fs:
+                    if f not in funcs:
+                        continue
+                    for nf in f.nested_fns:
+                        if not nf.force_own_cte:
+                            continue
+                        nf_table = f"res{nf.i}_{nf.name}"
+                        if not nf.groups:
+                            # add a dummy group by for nested fns without grouping
+                            groups_str += ", " + sql_str("{}.{}", nf_table, "v0")
+                            continue
+                        # add a conditions for all relevant groups
+                        nfg_cond = " AND " if wheres else "\nWHERE "
+                        cte += (
+                            nfg_cond +
+                            " AND ".join(
+                                sql_str(
+                                    f"{nf_table}.{{}} = {from_table}.{{}}",
+                                    groups_alias_to_code[nfg.alias],
+                                    nfg.alias
+                                )
+                                for nfg in nf.groups
+                                if nfg.alias in fg_aliases
+                            )
+                        )
                 cte += f"\n GROUP BY ({groups_str})"
             cte += "\n)"
             cte_format_kwargs = {a.alias: a.alias for f in fs for a in f.anaphors}
@@ -1355,24 +1395,31 @@ class ResultsMaker:
             for g in groups
         )
         main_cte += ", "  # between groups and funcs
-        main_cte += ", ".join(main_fn_selects)
+        sorted_main_fn_selects = sorted(
+            main_fn_selects,
+            key=lambda x: next(n for n, y in enumerate(funcs) if y.name == x[0])
+        )
+        main_cte += ", ".join(s for _, s in sorted_main_fn_selects)
         main_cte += ")"  # close jsonb_build_array
         main_cte += sql_str("\nFROM {}", largest_group_cte)
-        for gg, fs in funcs_by_groups.items():
-            if gg == largest_group:
+        for gg, fs in {**funcs_by_groups, **ungrouped_funcs}.items():
+            if not any(f.name in f_names for f in fs):
                 continue
             fgs = fs[0].groups
+            cte_name = sql_str("{}", f"res{i}_{gg}")
+            # No need to join the largest group's CTE: it's already "FROM"
+            if gg == largest_group:
+                continue
             if not fgs:
                 # TODO: HANDLE THIS, THERE MAY BE MULTIPLE TOTALs
-                main_cte += f"\nCROSS JOIN res{i}_{gg}"
+                main_cte += f"\nCROSS JOIN {cte_name}"
             else:
-                main_cte += f"\nJOIN res{i}_{gg} ON ("
+                main_cte += f"\nJOIN {cte_name} ON ("
                 main_cte += " AND ".join(
                     sql_str(
-                        "{}.{} = {}.{}",
+                        "{}.{} = "+cte_name+".{}",
                         largest_group_cte,
                         groups_alias_to_code[g.alias],
-                        f"res{i}_{gg}",
                         groups_alias_to_code[g.alias],
                     )
                     for g in fgs
@@ -1455,26 +1502,26 @@ class ResultsMaker:
         for f in functions:
             if f == "frequency":
                 func = AnalysisFunction(
-                    self, {"functionName": "frequency", "arguments": []}, groups
+                    i, self, {"functionName": "frequency", "arguments": []}, groups
                 )
                 funcs.append(func)
             if not isinstance(f, dict):
                 continue
-            # If counting the lowest layer there is only one entity of the lowest layer in the query,
+            # If counting the lowest layer and there is only one entity of the lowest layer in the query,
             # counting it is practically equivalent to frequency
             if f.get("functionName") == "count":
                 count_arg: dict = (f.get("arguments") or [{}])[0]
                 count_arg_lab = count_arg.get("entity") or ""
                 count_arg_lay = (self.r.label_layer.get(count_arg_lab) or ("", ""))[0]
-                if count_arg_lay == lowest_layer and n_lowest_layer == 1:
+                if count_arg_lay == lowest_layer and n_lowest_layer == 1 and len(functions) == 1:
                     func = AnalysisFunction(
-                        self, {"functionName": "frequency", "arguments": []}, groups
+                        i, self, {"functionName": "frequency", "arguments": []}, groups
                     )
                     funcs.append(func)
                     continue
             # Complex parse
             self.r.is_simple_stats = False
-            func = AnalysisFunction(self, f, groups)
+            func = AnalysisFunction(i, self, f, groups)
             funcs.append(func)
         group_attribs = [{"name": g.alias, "type": g.ref} for g in groups]
         func_attribs = [{"name": f.name, "type": f.type} for f in funcs]

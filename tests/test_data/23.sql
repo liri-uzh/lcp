@@ -15,22 +15,19 @@ WITH RECURSIVE fixed_parts AS
                match_list AS
   (SELECT "b_year"
    FROM fixed_parts),
+               res1_total_token AS
+  (SELECT count("token") AS v0
+   FROM "text_berg_korpus_echo_des_alples_1e01737e3ada4407892cb804a7ce5900_1"."token8" "token"),
                res1_g0 AS
   (SELECT "match_list"."b_year" AS "g0",
           count(*) AS v0
    FROM "match_list"
    GROUP BY ("match_list"."b_year")),
-               res1_count_t2 AS
-  (SELECT "match_list"."b_year" AS "g0",
-          count(*) AS v0
-   FROM "match_list"
-   CROSS JOIN "text_berg_korpus_echo_des_alples_1e01737e3ada4407892cb804a7ce5900_1"."token8" "t2"
-   GROUP BY ("match_list"."b_year")),
                res1 AS
   (SELECT 1::int2 AS rstype,
-          jsonb_build_array(FALSE, "res1_g0"."g0", res1_g0.v0, res1_count_t2.v0)
+          jsonb_build_array(FALSE, "res1_g0"."g0", res1_g0.v0, res1_total_token.v0)
    FROM "res1_g0"
-   JOIN res1_count_t2 ON ("res1_g0"."g0" = "res1_count_t2"."g0")) ,
+   CROSS JOIN "res1_total_token") ,
                res0 AS
   (SELECT 0::int2 AS rstype,
           jsonb_build_array(count(match_list.*))
